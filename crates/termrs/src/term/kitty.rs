@@ -485,8 +485,15 @@ impl KittyStore {
     ) -> Vec<PaneGraphic> {
         let mut out = Vec::new();
         self.placeholders(screen, pane_id, inner, &mut out);
-        self.direct(screen.alternate_screen(), pane_id, inner, cell_px, &mut out);
+        self.direct(screen, pane_id, inner, cell_px, &mut out);
         out
+    }
+
+    /// Forget direct placements: their absolute cells no longer match after a
+    /// pane resize, so keeping them would leave stale art over the new layout.
+    /// The program redraws whatever it still wants.
+    pub fn clear_placements(&mut self) {
+        self.placements.clear();
     }
 
     /// Group placeholder cells by the image id encoded in their foreground
@@ -543,16 +550,22 @@ impl KittyStore {
         }
     }
 
-    /// Emit direct placements anchored at their captured cursor cell.
+    /// Emit direct placements anchored at their captured cursor cell, clipped
+    /// to the pane so an image can never spill over a neighbouring pane.
     fn direct(
         &self,
-        alt: bool,
+        screen: &vt100::Screen,
         pane_id: usize,
         inner: (u16, u16, u16, u16),
         cell_px: (u32, u32),
         out: &mut Vec<PaneGraphic>,
     ) {
+        let alt = screen.alternate_screen();
+        let (screen_rows, screen_cols) = screen.size();
         for p in self.placements.iter().filter(|p| p.alt == alt) {
+            if p.col >= screen_cols || p.row >= screen_rows {
+                continue;
+            }
             let Some(img) = self.images.get(&p.image_id) else {
                 continue;
             };
@@ -564,14 +577,16 @@ impl KittyStore {
                     div_ceil_u32(img.height, cell_px.1.max(1)).min(u16::MAX as u32) as u16,
                 )
             };
+            let cols = cols.min(screen_cols - p.col).max(1);
+            let rows = rows.min(screen_rows - p.row).max(1);
             out.push(PaneGraphic {
                 key: graphic_key(pane_id, p.image_id, img.generation),
                 image_id: p.image_id,
                 cells: (
                     inner.0.saturating_add(p.col),
                     inner.1.saturating_add(p.row),
-                    cols.max(1),
-                    rows.max(1),
+                    cols,
+                    rows,
                 ),
                 image: img.rgba.clone(),
                 width: img.width,
@@ -744,3 +759,7 @@ fn div_ceil_u32(a: u32, b: u32) -> u32 {
 #[cfg(test)]
 #[path = "../test/kitty_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../test/wezterm_image_tests.rs"]
+mod wezterm_tests;

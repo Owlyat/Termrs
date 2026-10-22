@@ -691,6 +691,9 @@ impl Pane {
             log::warn!("pty{}: resize failed: {e}", self.id);
         }
         self.parser.screen_mut().set_size(rows, cols);
+        // Absolute image placements no longer line up with the resized grid;
+        // the program re-sends whatever it still shows at the new size.
+        self.kitty.clear_placements();
     }
 
     /// Send Ctrl+C to the foreground process.

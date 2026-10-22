@@ -181,6 +181,47 @@
             .is_empty());
     }
 
+    /// A direct placement is clipped to the pane grid so a large image cannot
+    /// spill over a neighbouring pane.
+    #[test]
+    fn direct_placement_clipped_to_pane() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(6, 20, 0);
+        parser.process(b"\x1b[2;16H"); // row 1, col 15 (0-based)
+        let img = image::RgbaImage::from_pixel(100, 100, image::Rgba([10, 20, 30, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let seq = format!("\x1b]1337;File=inline=1;width=100px;height=100px:{b64}\x07");
+        store.feed(seq.as_bytes(), &mut parser);
+
+        let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16));
+        assert_eq!(gs.len(), 1);
+        assert_eq!(gs[0].cells, (15, 1, 5, 5));
+    }
+
+    /// A resize invalidates direct placements; the hosted program redraws the
+    /// images it still wants, and stale art cannot linger over a new layout.
+    #[test]
+    fn resize_drops_direct_placements() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(6, 20, 0);
+        let png = tiny_png();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let seq = format!("\x1b]1337;File=inline=1:{b64}\x07");
+        store.feed(seq.as_bytes(), &mut parser);
+        assert_eq!(
+            store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16)).len(),
+            1
+        );
+
+        store.clear_placements();
+        assert!(store
+            .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+            .is_empty());
+    }
+
     /// A main-screen image is hidden (not dropped) while an app owns the
     /// alternate screen, and comes back when that app exits.
     #[test]
