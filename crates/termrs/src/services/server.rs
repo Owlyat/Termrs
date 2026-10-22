@@ -1,10 +1,11 @@
 //! HTTP server: remote control for termrs via REST API.
 //!
 //! Endpoints:
-//!   POST /key       — send a key press to the focused pane
-//!   POST /command   — type a full command string and press Enter
-//!   POST /interrupt — send Ctrl+C (SIGINT) to the focused pane
-//!   GET  /status    — get terminal text content
+//!   POST /key        — send a key press to the focused pane
+//!   POST /command    — type a full command string and press Enter
+//!   POST /interrupt  — send Ctrl+C (SIGINT) to the focused pane
+//!   GET  /status     — focused pane's screen (`?format=ansi` for SGR colors)
+//!   GET  /panes      — JSON of every pane (across workspaces) with ANSI text
 //!   GET  /screenshot — get PNG screenshot of the terminal
 
 use crossbeam_channel::{Receiver, Sender};
@@ -41,9 +42,20 @@ pub struct CommandRequest {
 pub enum ServerCommand {
     KeyPress { key: String, modifier: Option<String> },
     RunCommand(String),
-    GetStatus,
+    /// Focused pane screen; `ansi` selects SGR-colored rows.
+    GetStatus { ansi: bool },
+    /// Every pane in every workspace, as a JSON document with ANSI rows.
+    GetPanes,
     GetScreenshot,
     Quit,
+}
+
+/// `format=ansi` (case-insensitive) anywhere in a query string selects ANSI.
+fn query_has_ansi(query: &str) -> bool {
+    query.split('&').any(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        k.eq_ignore_ascii_case("format") && v.trim().eq_ignore_ascii_case("ansi")
+    })
 }
 
 /// Handle returned by the HTTP server.
@@ -88,8 +100,10 @@ fn handle_request(
 ) {
     let url = request.url().to_string();
     let method = request.method().clone();
+    // Routes are matched on the path; the query string carries options.
+    let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
 
-    match (method, url.as_str()) {
+    match (method, path) {
         (Method::Post, "/key") => {
             let mut body = String::new();
             if request.as_reader().read_to_string(&mut body).is_err() {
@@ -110,13 +124,34 @@ fn handle_request(
             respond(request, Response::from_string("ok"));
         }
         (Method::Get, "/status") => {
-            if cmd_tx.send(ServerCommand::GetStatus).is_err() {
+            let ansi = query_has_ansi(query);
+            if cmd_tx.send(ServerCommand::GetStatus { ansi }).is_err() {
                 respond(request, Response::from_string("server error").with_status_code(500));
                 return;
             }
             match status_rx.recv() {
                 Ok(text) => {
                     respond(request, Response::from_string(text));
+                }
+                Err(_) => {
+                    respond(request, Response::from_string("timeout").with_status_code(500));
+                }
+            }
+        }
+        (Method::Get, "/panes") => {
+            if cmd_tx.send(ServerCommand::GetPanes).is_err() {
+                respond(request, Response::from_string("server error").with_status_code(500));
+                return;
+            }
+            match status_rx.recv() {
+                Ok(json) => {
+                    let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                        .ok();
+                    let response = Response::from_string(json);
+                    match header {
+                        Some(h) => respond(request, response.with_header(h)),
+                        None => respond(request, response),
+                    }
                 }
                 Err(_) => {
                     respond(request, Response::from_string("timeout").with_status_code(500));
@@ -181,5 +216,20 @@ fn handle_request(
         _ => {
             respond(request, Response::from_string("not found").with_status_code(404));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::query_has_ansi;
+
+    #[test]
+    fn format_ansi_is_detected_case_insensitively() {
+        assert!(query_has_ansi("format=ansi"));
+        assert!(query_has_ansi("foo=1&format=ANSI"));
+        assert!(query_has_ansi("format= ansi "));
+        assert!(!query_has_ansi(""));
+        assert!(!query_has_ansi("format=plain"));
+        assert!(!query_has_ansi("noformat=ansi"));
     }
 }

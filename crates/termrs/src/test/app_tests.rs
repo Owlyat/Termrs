@@ -641,6 +641,71 @@
         rt.shutdown_background();
     }
 
+    /// Cloning a workspace rebuilds the same split tree and each pane's
+    /// directory under a fresh `ws-N`, and switches to it.
+    #[test]
+    fn clone_workspace_copies_layout_and_dirs() {
+        let _guard = crate::pty::lock_pty_tests();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (wake, _rx) = crossbeam_channel::unbounded::<()>();
+        let layout = unique_temp_path("clone");
+        let mut app = App::new(
+            Config::default(),
+            Some(layout.clone()),
+            rt.handle(),
+            &wake,
+            None,
+            None,
+            false,
+        )
+        .expect("app boots");
+
+        // Split into two panes and give the focused one a distinctive cwd.
+        let dir = std::env::temp_dir().join(format!(
+            "termrs-clone-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.handle_key(key(Key::Char('s'), Mods::CONTROL));
+        let source = app.ws().focused;
+        app.ws_mut()
+            .pane_mut(source)
+            .expect("focused pane")
+            .set_cwd_for_test(dir.clone());
+        let src_ids = app.ws().leaf_ids();
+        assert_eq!(src_ids.len(), 2);
+
+        app.clone_current_workspace();
+        assert_eq!(app.workspaces.len(), 2);
+        assert_eq!(app.current, 1);
+        assert_eq!(app.ws().name, "ws-1");
+        // Same shape, fresh (distinct) pane ids.
+        let clone_ids = app.ws().leaf_ids();
+        assert_eq!(clone_ids.len(), src_ids.len());
+        assert!(clone_ids.iter().all(|id| !src_ids.contains(id)));
+        // The pane cloned from the source's focused leaf starts in its
+        // directory (leaf order is visual order, the split's second leaf).
+        let cloned_second = clone_ids[1];
+        assert_eq!(
+            app.ws().pane(cloned_second).expect("cloned pane").cwd(),
+            dir.as_path()
+        );
+
+        for w in &mut app.workspaces {
+            w.kill_all();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&layout);
+        rt.shutdown_background();
+    }
+
     /// Zoom keys queue a font-size request for the window host.
     #[test]
     fn zoom_queues_font_size_request() {

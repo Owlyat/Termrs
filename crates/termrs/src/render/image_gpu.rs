@@ -38,6 +38,25 @@ pub struct Dot {
     pub color: [f32; 4],
 }
 
+/// One image a pane received over the kitty graphics protocol, positioned at
+/// a physical-pixel rectangle. `key` identifies the pixels so the texture is
+/// re-uploaded only when the image actually changes.
+pub struct Graphic {
+    pub key: u64,
+    pub rgba: Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    /// Destination rectangle in physical pixels: `(x, y, w, h)`.
+    pub rect: (f32, f32, f32, f32),
+}
+
+/// An uploaded graphic texture plus its current rectangle.
+struct GraphicLayer {
+    key: u64,
+    layer: Layer,
+    rect: (f32, f32, f32, f32),
+}
+
 /// External state handed to the post processor at build time: the shared
 /// braille dot list the UI fills each frame, plus the surface clear colour.
 pub struct ProcessorUserData {
@@ -67,6 +86,10 @@ pub struct ImagePostProcessor {
     text_uniform: wgpu::Buffer,
     backdrop: Option<Layer>,
     overlay: Option<Layer>,
+    /// Kitty graphics images for the visible panes, uploaded and cached by key.
+    graphics: Vec<GraphicLayer>,
+    /// Graphics handed over by the window host, applied on the next `process`.
+    pending_graphics: Option<Vec<Graphic>>,
     /// Terminal cursor drawn as a thin quad (bar/underline) over the text.
     cursor: Option<Layer>,
     cursor_color: Option<[u8; 3]>,
@@ -287,11 +310,24 @@ impl ImagePostProcessor {
         self.pending_overlay = None;
     }
 
+    /// Replace the kitty graphics set (per frame). Unchanged images are reused
+    /// (matched by `key`), so a static album cover is not re-uploaded every
+    /// frame; removed ones are dropped.
+    pub fn set_graphics(&mut self, graphics: Vec<Graphic>) {
+        self.pending_graphics = Some(graphics);
+    }
+
+    /// True while any graphics image is present.
+    pub fn has_graphics(&self) -> bool {
+        !self.graphics.is_empty() || self.pending_graphics.as_ref().is_some_and(|g| !g.is_empty())
+    }
+
     /// True while any layer is visible (drives redraws).
     pub fn has_image(&self) -> bool {
         self.overlay.is_some()
             || self.pending_overlay.is_some()
             || self.has_backdrop()
+            || self.has_graphics()
             || self.cursor_rect.is_some()
     }
 
@@ -310,6 +346,54 @@ impl ImagePostProcessor {
         if let Some(p) = self.pending_cursor.take() {
             self.cursor = Some(self.upload(queue, &p, "cursor"));
         }
+    }
+
+    /// Apply the pending graphics set: reuse textures whose `key` is unchanged
+    /// (only their position is refreshed), upload new ones, drop departed ones.
+    fn apply_graphics(&mut self, queue: &wgpu::Queue, sw: f32, sh: f32) {
+        let Some(incoming) = self.pending_graphics.take() else {
+            return;
+        };
+        let mut old: std::collections::HashMap<u64, GraphicLayer> =
+            std::mem::take(&mut self.graphics)
+                .into_iter()
+                .map(|g| (g.key, g))
+                .collect();
+        let mut out = Vec::with_capacity(incoming.len());
+        for g in incoming {
+            let ndc = self.ndc_for(g.rect, sw, sh);
+            let layer = match old.remove(&g.key) {
+                Some(existing) => existing.layer,
+                None => {
+                    let layer = self.upload(
+                        queue,
+                        &Pending {
+                            rgba: g.rgba.as_ref().clone(),
+                            width: g.width,
+                            height: g.height,
+                            ndc: [0.0, 0.0, 1.0, 1.0],
+                            alpha: 1.0,
+                        },
+                        "kitty",
+                    );
+                    log::info!(
+                        "kitty: graphic {:x} uploaded {}x{} px at {:?}",
+                        g.key,
+                        g.width,
+                        g.height,
+                        g.rect
+                    );
+                    layer
+                }
+            };
+            self.write_image_params(queue, &layer, ndc, 1.0);
+            out.push(GraphicLayer {
+                key: g.key,
+                layer,
+                rect: g.rect,
+            });
+        }
+        self.graphics = out;
     }
 
     fn upload(&self, queue: &wgpu::Queue, p: &Pending, label: &str) -> Layer {
@@ -509,6 +593,8 @@ impl PostProcessor for ImagePostProcessor {
             text_uniform,
             backdrop: None,
             overlay: None,
+            graphics: Vec::new(),
+            pending_graphics: None,
             cursor: None,
             cursor_color: None,
             pending_backdrop: None,
@@ -544,6 +630,9 @@ impl PostProcessor for ImagePostProcessor {
 
         let sw = surface_config.width.max(1) as f32;
         let sh = surface_config.height.max(1) as f32;
+
+        // Upload/reposition kitty graphics before the pass writes their params.
+        self.apply_graphics(queue, sw, sh);
 
         if let Some(b) = &self.backdrop {
             self.write_image_params(queue, b, [-1.0, -1.0, 1.0, 1.0], self.opacity);
@@ -629,6 +718,16 @@ impl PostProcessor for ImagePostProcessor {
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..braille_count, 0..1);
             }
+        // 3b. Kitty graphics (images hosted programs drew), over the text.
+        if !self.graphics.is_empty() {
+            pass.set_pipeline(&self.image.pipeline);
+            for g in &self.graphics {
+                if g.rect.2 > 0.5 && g.rect.3 > 0.5 {
+                    pass.set_bind_group(0, &g.layer.bind_group, &[]);
+                    pass.draw(0..4, 0..1);
+                }
+            }
+        }
         // 4. Overlay image (ctrl+i viewer) on top.
         if let (Some(o), Some(rect)) = (&self.overlay, self.rect)
             && rect.2 > 1.0 && rect.3 > 1.0 {

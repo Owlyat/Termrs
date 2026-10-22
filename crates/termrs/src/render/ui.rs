@@ -143,6 +143,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         {
             let inner = Block::default().borders(Borders::ALL).inner(*rect);
             normalize_block_cells(frame.buffer_mut(), inner, theme);
+            normalize_placeholder_cells(frame.buffer_mut(), inner);
         }
 
         // The wgpu backend does not draw a cursor. A `block` cursor is painted
@@ -378,6 +379,31 @@ fn normalize_block_cells(
             };
             cell.set_symbol(" ").set_fg(fill).set_bg(fill);
             cell.modifier.remove(Modifier::REVERSED);
+        }
+    }
+}
+
+/// Kitty graphics placeholder character (`ratatui-image`). A hosted program
+/// writes it (plus combining diacritics) where it wants an image; the image
+/// itself is drawn as a GPU texture by the post-process pass, so the font
+/// must not also paint a missing-glyph box there.
+const PLACEHOLDER: char = '\u{10EEEE}';
+
+/// Blank kitty graphics placeholder cells over `area` (see [`PLACEHOLDER`]).
+fn normalize_placeholder_cells(buf: &mut ratatui::buffer::Buffer, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let area_rect = buf.area;
+    let x_end = area.x.saturating_add(area.width).min(area_rect.width);
+    let y_end = area.y.saturating_add(area.height).min(area_rect.height);
+    for y in area.y..y_end {
+        for x in area.x..x_end {
+            let cell = &mut buf[(x, y)];
+            if cell.symbol().starts_with(PLACEHOLDER) {
+                // A space paints only the background, hiding the placeholder.
+                cell.set_symbol(" ");
+            }
         }
     }
 }

@@ -28,7 +28,10 @@ pub type HPCON = HANDLE;
 pub const PSUEDOCONSOLE_INHERIT_CURSOR: DWORD = 0x1;
 pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
 pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: DWORD = 0x4;
-#[allow(dead_code)]
+/// Ask ConPTY to forward Virtual Terminal sequences it does not itself
+/// understand (APC, e.g. the kitty graphics protocol) to the terminal instead
+/// of swallowing them. termrs parses all output itself, so passthrough is what
+/// lets hosted programs hand it images.
 pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: DWORD = 0x8;
 
 shared_library!(ConPtyFuncs,
@@ -43,25 +46,46 @@ shared_library!(ConPtyFuncs,
     pub fn ClosePseudoConsole(hpc: HPCON),
 );
 
-fn load_conpty() -> ConPtyFuncs {
+/// The ConPTY entry points plus whether they came from a sideloaded
+/// `conpty.dll` (Windows Terminal/WezTerm's OpenConsole).
+struct ConPtyHost {
+    funcs: ConPtyFuncs,
+    /// A sideloaded host supports `PSEUDOCONSOLE_PASSTHROUGH_MODE`; the system
+    /// conhost's behavior with that flag is unreliable, so it is only set here.
+    sideloaded: bool,
+}
+
+fn load_conpty() -> ConPtyHost {
     // If the kernel doesn't export these functions then their system is
     // too old and we cannot run.
     let kernel = ConPtyFuncs::open(Path::new("kernel32.dll")).expect(
         "this system does not support conpty.  Windows 10 October 2018 or newer is required",
     );
 
-    // We prefer to use a sideloaded conpty.dll and openconsole.exe host deployed
-    // alongside the application.  We check for this after checking for kernel
-    // support so that we don't try to proceed and do something crazy.
-    if let Ok(sideloaded) = ConPtyFuncs::open(Path::new("conpty.dll")) {
-        sideloaded
-    } else {
-        kernel
+    // termrs: sideload conpty.dll + OpenConsole.exe only from the executable's
+    // own directory. Opening the bare name would also find one on PATH (e.g. a
+    // developer's ~/.cargo/bin), which would silently switch ConPTY behaviour
+    // for unrelated processes such as the test harness. Confining the search to
+    // the app directory keeps the choice deterministic and packaging-driven.
+    let adjacent = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("conpty.dll")));
+    if let Some(path) = adjacent {
+        if let Ok(funcs) = ConPtyFuncs::open(&path) {
+            return ConPtyHost {
+                funcs,
+                sideloaded: true,
+            };
+        }
+    }
+    ConPtyHost {
+        funcs: kernel,
+        sideloaded: false,
     }
 }
 
 lazy_static! {
-    static ref CONPTY: ConPtyFuncs = load_conpty();
+    static ref CONPTY: ConPtyHost = load_conpty();
 }
 
 pub struct PsuedoCon {
@@ -73,28 +97,50 @@ unsafe impl Sync for PsuedoCon {}
 
 impl Drop for PsuedoCon {
     fn drop(&mut self) {
-        unsafe { (CONPTY.ClosePseudoConsole)(self.con) };
+        unsafe { (CONPTY.funcs.ClosePseudoConsole)(self.con) };
     }
 }
 
 impl PsuedoCon {
     pub fn new(size: COORD, input: FileDescriptor, output: FileDescriptor) -> Result<Self, Error> {
         let mut con: HPCON = INVALID_HANDLE_VALUE;
-        let result = unsafe {
-            (CONPTY.CreatePseudoConsole)(
+        // termrs: PSUEDOCONSOLE_INHERIT_CURSOR is deliberately NOT set.
+        // Upstream portable-pty passes it, which makes each new ConPTY inherit
+        // the *previous* console's input line. Under a shell host like Clink
+        // the next pane then starts with the last command already typed at the
+        // prompt. A GUI terminal has no cursor to inherit, so dropping it is
+        // safe.
+        //
+        // PASSTHROUGH_MODE forwards unknown VT sequences (kitty APC) instead
+        // of swallowing them. Only a sideloaded host supports it reliably, so
+        // the system conhost is left untouched; if a sideloaded host rejects
+        // the flag, retry without it.
+        let base = PSEUDOCONSOLE_RESIZE_QUIRK | PSEUDOCONSOLE_WIN32_INPUT_MODE;
+        let flags = if CONPTY.sideloaded {
+            base | PSEUDOCONSOLE_PASSTHROUGH_MODE
+        } else {
+            base
+        };
+        let mut result = unsafe {
+            (CONPTY.funcs.CreatePseudoConsole)(
                 size,
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
-                // termrs: PSUEDOCONSOLE_INHERIT_CURSOR is deliberately NOT
-                // set. Upstream portable-pty passes it, which makes each new
-                // ConPTY inherit the *previous* console's input line. Under a
-                // shell host like Clink the next pane then starts with the
-                // last command already typed at the prompt. A GUI terminal has
-                // no cursor to inherit, so dropping the flag is safe.
-                PSEUDOCONSOLE_RESIZE_QUIRK | PSEUDOCONSOLE_WIN32_INPUT_MODE,
+                flags,
                 &mut con,
             )
         };
+        if result != S_OK && CONPTY.sideloaded {
+            result = unsafe {
+                (CONPTY.funcs.CreatePseudoConsole)(
+                    size,
+                    input.as_raw_handle() as _,
+                    output.as_raw_handle() as _,
+                    base,
+                    &mut con,
+                )
+            };
+        }
         ensure!(
             result == S_OK,
             "failed to create psuedo console: HRESULT {}",
@@ -104,7 +150,7 @@ impl PsuedoCon {
     }
 
     pub fn resize(&self, size: COORD) -> Result<(), Error> {
-        let result = unsafe { (CONPTY.ResizePseudoConsole)(self.con, size) };
+        let result = unsafe { (CONPTY.funcs.ResizePseudoConsole)(self.con, size) };
         ensure!(
             result == S_OK,
             "failed to resize console to {}x{}: HRESULT: {}",

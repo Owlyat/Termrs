@@ -84,6 +84,13 @@ pub struct Pane {
     /// forwarded as win32 input records so the child sees key press *and*
     /// release with real timing (held keys, sliders, modifiers).
     win32_input_mode: bool,
+    /// Whether the foreground app enabled color-scheme update reports
+    /// (`DECSET 2031`). The current scheme is echoed once when it flips on,
+    /// the way a real terminal pushes dark/light mode to the app.
+    scheme_updates: bool,
+    /// Resolved theme background pushed from the app; answers `OSC 11`
+    /// background queries and derives the dark/light scheme report.
+    theme_bg: [u8; 3],
     /// Status line for a pane-scoped MCP server (see `crate::mcp`), shown at
     /// the top of the pane while the server runs. `None` for normal panes.
     pub mcp_status: Option<String>,
@@ -91,6 +98,9 @@ pub struct Pane {
     pub share_status: Option<String>,
     /// When set, raw PTY output is also broadcast here (to share viewers).
     share_out: Option<tokio::sync::broadcast::Sender<Vec<u8>>>,
+    /// Kitty graphics received from programs in this pane (album art, charts);
+    /// drawn through the GPU post-process pass.
+    kitty: crate::kitty::KittyStore,
 }
 
 /// How the child shell spells a "print my cwd" command.
@@ -129,6 +139,24 @@ const DSR_STATUS_REPLY: &[u8] = b"\x1b[0n";
 /// stretched on top of being cell-based.
 const CELL_SIZE: &[u8] = b"\x1b[16t";
 
+/// Primary device-attributes request (`CSI 0 c` / `CSI c`, DA1). TUIs (yazi)
+/// probe with this and stop waiting once it is answered. The reply advertises
+/// a VT220 with color (`62;22`) and deliberately omits sixel (`4`), which
+/// termrs cannot draw; `attrs.contains(&4)` would make a client send sixel.
+const DA1: &[u8] = b"\x1b[0c";
+const DA1_BARE: &[u8] = b"\x1b[c";
+const DA1_REPLY: &[u8] = b"\x1b[?62;22c";
+
+/// Terminal dark/light probes. `CSI ? 996 n` queries the current scheme,
+/// `DECSET 2031` enables update reports, and `OSC 11 ; ?` asks the background
+/// colour. A flavor-aware app (yazi's dark/light flavor picker) only recolours
+/// itself once one of these is answered, so without them it stays on its
+/// built-in preset theme.
+const COLOR_SCHEME_QUERY: &[u8] = b"\x1b[?996n";
+const COLOR_SCHEME_ON: &[u8] = b"\x1b[?2031h";
+const COLOR_SCHEME_OFF: &[u8] = b"\x1b[?2031l";
+const BG_QUERY: &[u8] = b"\x1b]11;?";
+
 /// ConPTY asks the terminal to switch keyboard input into `win32-input-mode`
 /// on startup (`CSI ? 9001 h` / `l`). Honouring it is what preserves key-up
 /// events; without it a hosted console app never sees a key release.
@@ -138,6 +166,11 @@ const WIN32_INPUT_OFF: &[u8] = b"\x1b[?9001l";
 /// Bytes kept across chunks so a query split over two reads is still seen.
 /// Longest sequence is `WIN32_INPUT_ON` (8 bytes); keep a little more.
 const QUERY_TAIL_KEEP: usize = 12;
+
+/// Background assumed before the app pushes the resolved theme (`[theme]
+/// background`, default `#101014`). Only used for the first frames' capability
+/// replies, so a wrong guess self-corrects on the next `poll`.
+const DEFAULT_THEME_BG: [u8; 3] = [0x10, 0x10, 0x14];
 
 /// Toggle termrs's own Ctrl+C immunity (see `install_console_guard`).
 // §3 Spawn constructors (OS-specific) — start here to change how shells boot.
@@ -243,6 +276,12 @@ impl Pane {
         // Advertise a capable terminal so shells enable color.
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // ratatui-image and peers pick their protocol from `TERM_PROGRAM` and
+        // only recognize a fixed list of names; termrs renders the iTerm2
+        // inline-image protocol, so claim the one such programs already treat
+        // as iTerm2-capable. Without it they detect nothing usable (the kitty
+        // capability reply is dropped by ConPTY) and fall back to half-blocks.
+        cmd.env("TERM_PROGRAM", "WezTerm");
         // cmd.exe prompt with an OSC 133;A marker ($E = ESC), so yank can
         // find exactly where a command's output starts. Other shells ignore
         // PROMPT, and users can override it in their own profile.
@@ -346,9 +385,12 @@ impl Pane {
             shell_kind,
             last_out: std::time::Instant::now(),
             win32_input_mode: false,
+            scheme_updates: false,
+            theme_bg: DEFAULT_THEME_BG,
             mcp_status: None,
             share_status: None,
             share_out: None,
+            kitty: crate::kitty::KittyStore::new(),
         })
     }
 
@@ -358,7 +400,23 @@ impl Pane {
         let mut n = 0;
         while let Ok(chunk) = self.rx.try_recv() {
             n += chunk.raw.len();
-            self.answer_queries(&chunk.raw);
+            // Query order matters: the status reply (`ESC[0n`) must go last,
+            // after the cell-size and kitty replies, so a capability probe
+            // reads them before it stops (see `answer_queries`).
+            let status = self.answer_queries(&chunk.raw);
+            // Terminal image protocols (kitty APC, iTerm2 OSC 1337): the feed
+            // forwards plain bytes to the parser itself and intercepts the
+            // image sequences between them, so an iTerm2 image lands on the
+            // cursor at the point it is written. It returns any reply the
+            // child is waiting for (the kitty capability query).
+            let replies = self.kitty.feed(&chunk.raw, &mut self.parser);
+            if !replies.is_empty() {
+                self.write_reply(&replies);
+            }
+            if status > 0 {
+                let reply = DSR_STATUS_REPLY.repeat(status);
+                self.write_reply(&reply);
+            }
             self.record_output(&chunk.text, chunk.marks, &chunk.osc7);
             // Mirror raw output to share viewers (if any) before parsing.
             // No viewers attached is routine (broadcast has no receivers).
@@ -366,7 +424,6 @@ impl Pane {
                 && let Err(e) = tx.send(chunk.raw.clone()) {
                     log::debug!("pty{}: share mirror failed: {e}", self.id);
                 }
-            self.parser.process(&chunk.raw);
         }
         if !self.dead
             && let Ok(Some(_)) = self.child.try_wait() {
@@ -493,18 +550,27 @@ impl Pane {
     /// Reply to terminal queries in `bytes`:
     /// - `ESC[6n`: cursor position (ConPTY blocks for `ESC[<row>;<col>R`
     ///   at startup; without it the shell stalls before its first prompt),
-    /// - `ESC[5n`: device status (`ESC[0n` = OK; ends graphics-capability
-    ///   probes instead of letting them hang until timeout),
     /// - `ESC[16t`: cell size in pixels (`ESC[6;<h>;<w>t`; lets TUIs size
-    ///   halfblock art to the real cell aspect instead of a 10x20 guess).
+    ///   halfblock art to the real cell aspect instead of a 10x20 guess),
+    /// - `ESC[0c` / `ESC[c` (DA1): device attributes, so a probe stops waiting,
+    /// - `ESC[?996n` / `DECSET 2031` / `OSC 11 ; ?`: dark/light scheme and
+    ///   background colour, so a flavor-aware TUI (yazi) loads its real theme
+    ///   instead of a built-in preset.
+    ///
+    /// The `ESC[5n` device-status reply (`ESC[0n`) is deliberately *not* sent
+    /// here: a capability probe (e.g. `ratatui-image`) reads until it sees the
+    /// status and then stops, so writing it before the cell-size (and kitty)
+    /// replies made the probe discard them and fall back to half-blocks. The
+    /// caller writes that reply last; this returns how many are pending.
     ///
     /// A chunk boundary can split a sequence, so the previous tail is
     /// prepended for scanning.
-    fn answer_queries(&mut self, bytes: &[u8]) {
+    fn answer_queries(&mut self, bytes: &[u8]) -> usize {
         let mut scan = Vec::with_capacity(self.query_tail.len() + bytes.len());
         scan.extend_from_slice(&self.query_tail);
         scan.extend_from_slice(bytes);
         let (dsr, status, cell) = count_queries(&scan);
+        let reports = count_reports(&scan);
         // ConPTY requests win32-input-mode on startup; track it so key events
         // can be forwarded as win32 records (press *and* release).
         let mode = match (rfind(&scan, WIN32_INPUT_ON), rfind(&scan, WIN32_INPUT_OFF)) {
@@ -519,11 +585,19 @@ impl Pane {
             self.win32_input_mode = mode;
             log::info!("pane {}: win32-input-mode {}", self.id, if mode { "on" } else { "off" });
         }
+        // A fresh `DECSET 2031h` asks the terminal to push the current scheme.
+        let mut scheme_push = false;
+        if let Some(on) = reports.scheme_updates
+            && on != self.scheme_updates
+        {
+            self.scheme_updates = on;
+            scheme_push = on;
+        }
         // Keep a short tail in case an escape is split across chunks.
         let keep = QUERY_TAIL_KEEP.min(scan.len());
         self.query_tail = scan[scan.len() - keep..].to_vec();
-        if dsr == 0 && status == 0 && cell == 0 {
-            return;
+        if dsr == 0 && cell == 0 && reports.is_empty() && !scheme_push {
+            return status;
         }
         let mut reply = Vec::new();
         if dsr > 0 {
@@ -533,9 +607,6 @@ impl Pane {
                 reply.extend_from_slice(report.as_bytes());
             }
         }
-        for _ in 0..status {
-            reply.extend_from_slice(DSR_STATUS_REPLY);
-        }
         // Without known cell pixels there is nothing truthful to report
         // (a guess would distort images more than the probe's own default).
         if cell > 0 && let Some((w, h)) = self.cell_px {
@@ -544,13 +615,35 @@ impl Pane {
                 reply.extend_from_slice(report.as_bytes());
             }
         }
+        // Capability reports, all derived from the resolved theme background:
+        // the scheme answer goes out once per query and once when the app flips
+        // DECSET 2031 on; the background answer once per `OSC 11` query.
+        for _ in 0..reports.da1 {
+            reply.extend_from_slice(DA1_REPLY);
+        }
+        let scheme = scheme_report(self.theme_bg);
+        for _ in 0..(reports.color_scheme + usize::from(scheme_push)) {
+            reply.extend_from_slice(scheme.as_bytes());
+        }
+        let background = background_report(self.theme_bg);
+        for _ in 0..reports.bg {
+            reply.extend_from_slice(background.as_bytes());
+        }
         if !reply.is_empty() {
-            if let Err(e) = self.writer.write_all(&reply) {
-                log::warn!("pty{}: query reply write failed: {e}", self.id);
-            }
-            if let Err(e) = self.writer.flush() {
-                log::warn!("pty{}: query reply flush failed: {e}", self.id);
-            }
+            self.write_reply(&reply);
+        }
+        status
+    }
+
+    /// Write a query/graphics reply back to the child's stdin and flush it.
+    /// Failures are logged, never fatal: a closed pipe just means the program
+    /// is gone.
+    fn write_reply(&mut self, bytes: &[u8]) {
+        if let Err(e) = self.writer.write_all(bytes) {
+            log::warn!("pty{}: query reply write failed: {e}", self.id);
+        }
+        if let Err(e) = self.writer.flush() {
+            log::warn!("pty{}: query reply flush failed: {e}", self.id);
         }
     }
 
@@ -561,6 +654,13 @@ impl Pane {
         if width > 0 && height > 0 {
             self.cell_px = Some((width, height));
         }
+    }
+
+    /// Remember the resolved theme background (pushed by the app). Drives the
+    /// background (`OSC 11`) and dark/light scheme replies so a hosted TUI
+    /// picks a palette that matches what termrs actually draws.
+    pub fn set_theme_bg(&mut self, bg: [u8; 3]) {
+        self.theme_bg = bg;
     }
 
     /// Resize PTY + parser when layout rect changes. Pixel dimensions come
@@ -909,6 +1009,19 @@ impl Pane {
         self.parser.screen()
     }
 
+    /// Kitty graphics to draw for this pane, anchored to its `inner` cell
+    /// rectangle `(x, y, width, height)` on the full screen. `cell_px` (from
+    /// the GPU backend) sizes images placed without explicit cell dimensions.
+    pub fn graphics(
+        &self,
+        pane_id: usize,
+        inner: (u16, u16, u16, u16),
+    ) -> Vec<crate::kitty::PaneGraphic> {
+        let cell_px = self.cell_px.unwrap_or((10, 20));
+        self.kitty
+            .graphics(self.parser.screen(), pane_id, inner, cell_px)
+    }
+
     /// Install (or clear) the broadcast sink raw PTY output is mirrored to for
     /// share viewers. See [`crate::share`].
     pub fn set_share_out(&mut self, tx: Option<tokio::sync::broadcast::Sender<Vec<u8>>>) {
@@ -1093,6 +1206,37 @@ impl Pane {
     }
 }
 
+/// How a pane's visible screen is serialized for remote clients
+/// (HTTP `/status` & `/panes`, MCP `get_screen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenFormat {
+    Plain,
+    Ansi,
+}
+
+/// A screen that can be rendered as plain or SGR-colored text. Implemented by
+/// [`Pane`] so the HTTP and MCP layers select an encoding without duplicating
+/// the cell-walking logic.
+// §5 remote-facing screen serialization (shared by the HTTP server and MCP).
+pub trait ScreenSource {
+    /// Visible rows in `format` (trailing blanks padded/trimmed per format).
+    fn screen_lines(&self, format: ScreenFormat) -> Vec<String>;
+
+    /// The rows joined with `\n`.
+    fn screen_text(&self, format: ScreenFormat) -> String {
+        self.screen_lines(format).join("\n")
+    }
+}
+
+impl ScreenSource for Pane {
+    fn screen_lines(&self, format: ScreenFormat) -> Vec<String> {
+        match format {
+            ScreenFormat::Plain => self.grid_lines(),
+            ScreenFormat::Ansi => self.grid_lines_ansi(),
+        }
+    }
+}
+
 /// Append one SGR color selector for `color` (`38;…` fg, `48;…` bg).
 /// `Default` emits nothing: callers reset instead.
 // §5 ANSI helper for the MCP `format: "ansi"` path (used by `grid_lines_ansi`).
@@ -1146,6 +1290,69 @@ fn count_queries(data: &[u8]) -> (usize, usize, usize) {
         data.windows(needle.len()).filter(|w| *w == needle).count()
     };
     (count(DSR), count(DSR_STATUS), count(CELL_SIZE))
+}
+
+/// Capability queries handled on top of the cursor/status/cell trio, with the
+/// last `DECSET 2031` state seen (`None` when the toggle never appears).
+#[derive(Default, Clone, Copy)]
+struct Reports {
+    da1: usize,
+    color_scheme: usize,
+    bg: usize,
+    scheme_updates: Option<bool>,
+}
+
+impl Reports {
+    /// Whether any counted query was present (the mode toggle is state, not a
+    /// one-shot reply, so it is excluded).
+    fn is_empty(&self) -> bool {
+        self.da1 == 0 && self.color_scheme == 0 && self.bg == 0
+    }
+}
+
+/// Count the capability queries in `data` (companion to `count_queries`).
+fn count_reports(data: &[u8]) -> Reports {
+    let count = |needle: &[u8]| {
+        if data.len() < needle.len() {
+            return 0;
+        }
+        data.windows(needle.len()).filter(|w| *w == needle).count()
+    };
+    Reports {
+        da1: count(DA1) + count(DA1_BARE),
+        color_scheme: count(COLOR_SCHEME_QUERY),
+        bg: count(BG_QUERY),
+        scheme_updates: match (rfind(data, COLOR_SCHEME_ON), rfind(data, COLOR_SCHEME_OFF)) {
+            (Some(on), Some(off)) => Some(on > off),
+            (Some(_), None) => Some(true),
+            (None, Some(_)) => Some(false),
+            (None, None) => None,
+        },
+    }
+}
+
+/// Whether an sRGB background reads as light. Relative luminance (ITU-R
+/// BT.709) above `0.6` matches the usual terminal auto dark/light heuristic.
+fn scheme_is_light([r, g, b]: [u8; 3]) -> bool {
+    let luma = r as f32 * 0.2627 + g as f32 * 0.6780 + b as f32 * 0.0593;
+    luma / 255.0 > 0.6
+}
+
+/// `CSI ? 997 ; Ps n` color-scheme report for a background (`Ps=1` dark,
+/// `Ps=2` light), the reply a real terminal pushes for `CSI ? 996 n` and
+/// `DECSET 2031`.
+fn scheme_report(bg: [u8; 3]) -> &'static str {
+    if scheme_is_light(bg) {
+        "\x1b[?997;2n"
+    } else {
+        "\x1b[?997;1n"
+    }
+}
+
+/// `OSC 11 ; rgb:RRRR/GGGG/BBBB ST` background report (each channel duplicated
+/// to a 16-bit value), the reply to the `OSC 11 ; ?` query.
+fn background_report([r, g, b]: [u8; 3]) -> String {
+    format!("\x1b]11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\")
 }
 
 /// Last index of `needle` in `hay` (`None` when absent).
@@ -1360,7 +1567,7 @@ mod win32_mode_tests {
 
 #[cfg(test)]
 mod query_tests {
-    use super::{CELL_SIZE, DSR, DSR_STATUS, QUERY_TAIL_KEEP, count_queries};
+    use super::{CELL_SIZE, DSR, DSR_STATUS, QUERY_TAIL_KEEP, background_report, count_queries, count_reports, scheme_is_light, scheme_report};
 
     #[test]
     fn counts_each_query_kind() {
@@ -1404,6 +1611,59 @@ mod query_tests {
         let (w, h) = (8u32, 16u32);
         let report = format!("\x1b[6;{h};{w}t");
         assert_eq!(report, "\x1b[6;16;8t");
+    }
+
+    #[test]
+    fn counts_capability_reports() {
+        // yazi's startup burst: DA1, color-scheme query, background query,
+        // then it enables scheme updates.
+        let mut burst = Vec::new();
+        burst.extend_from_slice(b"\x1b[0c");
+        burst.extend_from_slice(b"\x1b[?996n");
+        burst.extend_from_slice(b"\x1b]11;?\x07");
+        burst.extend_from_slice(b"\x1b[?2031h");
+        let r = count_reports(&burst);
+        assert_eq!((r.da1, r.color_scheme, r.bg), (1, 1, 1));
+        assert_eq!(r.scheme_updates, Some(true));
+        assert!(!r.is_empty());
+    }
+
+    #[test]
+    fn bare_da1_and_toggle_off() {
+        let r = count_reports(b"\x1b[c\x1b[?2031l");
+        assert_eq!(r.da1, 1);
+        assert_eq!(r.scheme_updates, Some(false));
+        assert!(!r.is_empty());
+        // The mode toggle alone is state, not a counted one-shot query.
+        assert!(count_reports(b"\x1b[?2031l").is_empty());
+    }
+
+    #[test]
+    fn background_reports_are_capped_by_query_count() {
+        // Two `OSC 11` queries -> two answers; unrelated output counts none.
+        assert_eq!(count_reports(b"\x1b]11;?\x07\x1b]11;?\x1b\\").bg, 2);
+        assert!(count_reports(b"just plain text").is_empty());
+    }
+
+    #[test]
+    fn scheme_is_light_tracks_luminance() {
+        assert!(!scheme_is_light([0x10, 0x10, 0x14])); // default dark theme bg
+        assert!(scheme_is_light([0xff, 0xff, 0xff]));
+        assert!(scheme_is_light([0xfa, 0xfa, 0xfa]));
+        assert!(!scheme_is_light([0x28, 0x28, 0x28]));
+    }
+
+    #[test]
+    fn report_bytes_match_expected_protocol() {
+        // Dark background -> `CSI ? 997 ; 1 n`; light -> `; 2 n`.
+        assert_eq!(scheme_report([0x10, 0x10, 0x14]), "\x1b[?997;1n");
+        assert_eq!(scheme_report([0xff, 0xff, 0xff]), "\x1b[?997;2n");
+        // `OSC 11` duplicates each byte into a 16-bit channel, ST-terminated.
+        assert_eq!(
+            background_report([0x10, 0x10, 0x14]),
+            "\x1b]11;rgb:1010/1010/1414\x1b\\"
+        );
+        assert_eq!(background_report([0, 0, 0]), "\x1b]11;rgb:0000/0000/0000\x1b\\");
     }
 }
 

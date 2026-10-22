@@ -426,6 +426,14 @@ impl Workspace {
         died
     }
 
+    /// Push the resolved theme background into every pane so its capability
+    /// replies (`OSC 11`, dark/light scheme) match what termrs draws.
+    pub fn set_theme_bg(&mut self, bg: [u8; 3]) {
+        for p in &mut self.panes {
+            p.set_theme_bg(bg);
+        }
+    }
+
     /// Leaf ids in visual order.
     pub fn leaf_ids(&self) -> Vec<usize> {
         let mut out = Vec::new();

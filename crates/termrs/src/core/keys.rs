@@ -456,6 +456,20 @@ fn is_os_shortcut(key: &WinitKey, mods: Mods) -> bool {
     matches!(key, WinitKey::Named(NamedKey::Tab)) && mods.contains(Mods::ALT)
 }
 
+/// Whether a key event is a lone dead key (a combining accent such as
+/// `` ` `` on a US-International layout). Such a press produces no text and
+/// winit reports it as `Unidentified`; re-emitting the accent's *base*
+/// character would make a double press (dead key + its combining key) send
+/// two characters instead of the one the OS composed. AltGr combos carry
+/// ALT/CONTROL and keep their modifier-free fallback, so this only fires for
+/// a bare accent key.
+fn is_dead_key(logical: &WinitKey, text: Option<&str>, mods: Mods) -> bool {
+    text.is_none()
+        && !mods.contains(Mods::CONTROL)
+        && !mods.contains(Mods::ALT)
+        && matches!(logical, WinitKey::Unidentified(_))
+}
+
 /// Choose the key to classify. Windows reports Alt/AltGr+letter combos as
 /// `Unidentified` on layouts with no mapping for that Alt level (e.g.
 /// Ctrl+Alt+Shift+S on an AltGr layout). The modifier-free layout character is
@@ -473,6 +487,9 @@ fn resolve_logical(logical: &WinitKey, without_modifiers: &WinitKey) -> WinitKey
 /// `WindowEvent::ModifiersChanged`.
 pub fn from_winit(ev: &WinitKeyEvent, mods: Mods) -> Option<KeyPress> {
     if is_os_shortcut(&ev.logical_key, mods) {
+        return None;
+    }
+    if is_dead_key(&ev.logical_key, ev.text.as_deref(), mods) {
         return None;
     }
     let mut mods = mods;

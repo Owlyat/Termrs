@@ -1,0 +1,230 @@
+    use super::*;
+
+    /// A 1x1 RGBA image `[1, 2, 3, 4]` in base64 (standard, padded).
+    const PIXEL: &str = "AQIDBA==";
+
+    fn transmit(id: u32, virtual_placement: bool, more: Option<u32>) -> Vec<u8> {
+        let u = if virtual_placement { 1 } else { 0 };
+        let m = match more {
+            Some(m) => format!(",m={m}"),
+            None => String::new(),
+        };
+        format!("\x1b_Gi={id},a=T,f=32,U={u},s=1,v=1{m};{PIXEL}\x1b\\").into_bytes()
+    }
+
+    /// Feed bytes through a throwaway parser (most tests only care about the
+    /// store's state).
+    fn feed(store: &mut KittyStore, bytes: &[u8]) {
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        store.feed(bytes, &mut parser);
+    }
+
+    #[test]
+    fn parses_control_pairs() {
+        let c = parse_control("a=T,f=32,s=20,v=10,i=42,U=1,m=1");
+        assert_eq!(c.action, Some('T'));
+        assert_eq!(c.format, Some(32));
+        assert_eq!((c.width, c.height), (Some(20), Some(10)));
+        assert_eq!(c.id, Some(42));
+        assert!(c.virtual_placement && c.more);
+    }
+
+    #[test]
+    fn capability_query_is_answered_ok() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        let reply = store.feed(
+            b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+            &mut parser,
+        );
+        assert_eq!(reply, b"\x1b_Gi=31;OK\x1b\\");
+    }
+
+    #[test]
+    fn compression_probe_is_refused() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        let reply = store.feed(
+            b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24,o=z;AAAA\x1b\\",
+            &mut parser,
+        );
+        assert_eq!(reply, b"\x1b_Gi=32;EINVAL\x1b\\");
+    }
+
+    #[test]
+    fn stores_a_transmitted_image_split_across_reads() {
+        let mut store = KittyStore::new();
+        // Split mid control string and mid payload across two feeds.
+        let seq = transmit(7, true, None);
+        let (a, b) = seq.split_at(seq.len() / 2);
+        feed(&mut store, a);
+        feed(&mut store, b);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn placeholder_cell_maps_to_image() {
+        let mut store = KittyStore::new();
+        feed(&mut store, &transmit(7, true, None));
+
+        // Draw the placeholder with the image id (low 24 bits) as fg colour.
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        let bytes = format!("\x1b[38;2;0;0;7m{PLACEHOLDER}");
+        parser.process(bytes.as_bytes());
+
+        let gs = store.graphics(parser.screen(), 3, (1, 1, 4, 4), (8, 16));
+        assert_eq!(gs.len(), 1);
+        let g = &gs[0];
+        assert_eq!(g.cells, (1, 1, 1, 1));
+        assert_eq!((g.width, g.height), (1, 1));
+        assert_eq!(g.image.as_slice(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn placeholder_box_spans_all_cells() {
+        let mut store = KittyStore::new();
+        feed(&mut store, &transmit(9, true, None));
+        // Two placeholder cells on one row, sharing the id colour.
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        let bytes = format!("\x1b[38;2;0;0;9m{PLACEHOLDER}{PLACEHOLDER}");
+        parser.process(bytes.as_bytes());
+        let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+        assert_eq!(gs.len(), 1);
+        assert_eq!(gs[0].cells, (0, 0, 2, 1));
+    }
+
+    #[test]
+    fn chunked_transmission_reassembles() {
+        let mut store = KittyStore::new();
+        feed(&mut store, b"\x1b_Gi=9,a=T,f=32,s=1,v=1,m=1;AQID\x1b\\");
+        assert_eq!(store.len(), 0, "nothing stored until the last chunk");
+        feed(&mut store, b"\x1b_Gm=0;BA==\x1b\\");
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn deleting_all_drops_images() {
+        let mut store = KittyStore::new();
+        feed(&mut store, &transmit(7, true, None));
+        assert_eq!(store.len(), 1);
+        feed(&mut store, b"\x1b_Ga=d,d=a\x1b\\");
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn retains_generation_across_retransmit() {
+        let mut store = KittyStore::new();
+        feed(&mut store, &transmit(7, true, None));
+        let g1 = store.images.get(&7).map(|i| i.generation).unwrap();
+        feed(&mut store, &transmit(7, true, None));
+        let g2 = store.images.get(&7).map(|i| i.generation).unwrap();
+        assert!(g2 > g1, "retransmit must bump the generation");
+    }
+
+    /// A 2x2 PNG in base64, for the iTerm2 sequence.
+    fn tiny_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut buf = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut buf),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        buf
+    }
+
+    /// iTerm2 `ESC ] 1337 ; File=…` places the image at the cursor; the parser
+    /// cursor is captured at the point the sequence is written.
+    #[test]
+    fn iterm2_inline_image_anchors_at_cursor() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(6, 20, 0);
+        parser.process(b"\x1b[3;4H"); // cursor -> row 2, col 3 (0-based)
+
+        let png = tiny_png();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let seq = format!(
+            "\x1b]1337;File=inline=1;size={};width=2px;height=2px;doNotMoveCursor=1:{b64}\x07",
+            png.len()
+        );
+        let replies = store.feed(seq.as_bytes(), &mut parser);
+        assert!(replies.is_empty());
+
+        let gs = store.graphics(parser.screen(), 1, (0, 0, 20, 6), (8, 16));
+        assert_eq!(gs.len(), 1, "iTerm2 image becomes one graphic");
+        assert_eq!(gs[0].cells.0, 3, "placed at the captured cursor column");
+        assert_eq!(gs[0].cells.1, 2, "placed at the captured cursor row");
+        // 2px / 8px cell -> 1 cell; 2px / 16px cell -> 1 cell.
+        assert_eq!((gs[0].cells.2, gs[0].cells.3), (1, 1));
+        assert_eq!((gs[0].width, gs[0].height), (2, 2));
+    }
+
+    /// Leaving the alternate screen discards its placements: yazi exits without
+    /// deleting its iTerm2 preview, so the image must not outlive it.
+    #[test]
+    fn leaving_alt_screen_drops_direct_placement() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(6, 20, 0);
+        store.feed(b"\x1b[?1049h", &mut parser);
+        let png = tiny_png();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let seq = format!("\x1b]1337;File=inline=1:{b64}\x07");
+        store.feed(seq.as_bytes(), &mut parser);
+        assert_eq!(
+            store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16)).len(),
+            1
+        );
+
+        store.feed(b"\x1b[?1049l", &mut parser);
+        assert!(store
+            .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+            .is_empty());
+    }
+
+    /// A main-screen image is hidden (not dropped) while an app owns the
+    /// alternate screen, and comes back when that app exits.
+    #[test]
+    fn main_screen_placement_hidden_during_alt_session() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(6, 20, 0);
+        let png = tiny_png();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let seq = format!("\x1b]1337;File=inline=1:{b64}\x07");
+        store.feed(seq.as_bytes(), &mut parser);
+
+        store.feed(b"\x1b[?1049h", &mut parser);
+        assert!(store
+            .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+            .is_empty());
+
+        store.feed(b"\x1b[?1049l", &mut parser);
+        assert_eq!(
+            store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16)).len(),
+            1
+        );
+    }
+
+    /// The sequence split across reads still completes and stores the image.
+    #[test]
+    fn iterm2_split_across_reads() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(6, 20, 0);
+        let png = tiny_png();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let seq = format!("\x1b]1337;File=inline=1;size={};width=auto:{b64}\x07", png.len());
+        let (a, b) = seq.as_bytes().split_at(seq.len() / 2);
+        store.feed(a, &mut parser);
+        store.feed(b, &mut parser);
+        assert_eq!(store.len(), 1);
+    }
+
+    /// A non-image OSC (e.g. a window title) is left for the parser and stored
+    /// as nothing.
+    #[test]
+    fn non_image_osc_is_ignored() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(4, 40, 0);
+        store.feed(b"\x1b]0;title\x07", &mut parser);
+        assert_eq!(store.len(), 0);
+        assert_eq!(parser.screen().size(), (4, 40));
+    }

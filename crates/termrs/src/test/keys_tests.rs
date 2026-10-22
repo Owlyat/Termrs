@@ -90,6 +90,27 @@
         assert!(matches(&press(Key::Char('s'), mods), "ctrl+shift+alt+s"));
     }
 
+    /// A lone dead key (`` ` `` on a US-International layout) reports no text
+    /// and an `Unidentified` logical key; it must be dropped so pressing the
+    /// key twice yields one backtick, not two. AltGr combos and keys that
+    /// carry text are unaffected.
+    #[test]
+    fn dead_key_without_text_is_dropped() {
+        use winit::keyboard::{Key as WinitKey, NativeKey};
+
+        let dead = WinitKey::Unidentified(NativeKey::Unidentified);
+        assert!(is_dead_key(&dead, None, Mods::empty()));
+        // Shifted dead keys (e.g. `~`) are still dead.
+        assert!(is_dead_key(&dead, None, Mods::SHIFT));
+        // The combining press carries text: not a dead key.
+        assert!(!is_dead_key(&dead, Some("`"), Mods::empty()));
+        // AltGr/Alt combos keep the modifier-free fallback.
+        assert!(!is_dead_key(&dead, None, Mods::ALT));
+        assert!(!is_dead_key(&dead, None, Mods::CONTROL));
+        // A resolvable character is never a dead key.
+        assert!(!is_dead_key(&WinitKey::Character("`".into()), None, Mods::empty()));
+    }
+
     #[test]
     fn select_mode_binding_matches_ctrl_shift_space() {
         let mut mods = Mods::empty();

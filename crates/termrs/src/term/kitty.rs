@@ -1,0 +1,746 @@
+//! Terminal image protocols: receive images a pane's programs transmit.
+//!
+//! Termrs **is** the terminal, so a hosted TUI (e.g. one using
+//! `ratatui-image`) can hand it images and have them drawn crisply through the
+//! GPU post-process pass (`image_gpu.rs`) instead of falling back to coarse
+//! half-block art. Two protocols are understood:
+//!
+//! * **Kitty graphics** (APC `ESC _ G … ESC \`):
+//!   - *Unicode placeholders* (`ratatui-image`'s kitty path): the image is
+//!     transmitted once as a *virtual* placement (`U=1`) and drawn by writing
+//!     the placeholder character `U+10EEEE` into the text grid, with the image
+//!     id in the foreground colour. [`KittyStore::graphics`] scans the
+//!     `vt100::Screen` for those cells and maps their bounding box onto the
+//!     image.
+//!   - *Direct placement* (`a=T`/`a=p`): the image is placed at the cursor for
+//!     `c` columns by `r` rows.
+//! * **iTerm2 inline images** (OSC `ESC ] 1337 ; File=…:<base64> BEL`): the PNG
+//!   is placed at the cursor. This is what `ratatui-image` uses in WezTerm-
+//!   style terminals, and the reason a program may never take the kitty path.
+//!
+//! [`KittyStore::feed`] is fed the raw PTY bytes on the reader side of
+//! `Pane::poll`. It forwards plain bytes to the `vt100` parser and intercepts
+//! the image sequences between them, so an iTerm2 image is anchored to the
+//! cursor *at the moment it is written*. Incomplete sequences split across
+//! reads are buffered, and any reply a program waits for (the kitty capability
+//! query) is returned for the caller to write back.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use base64::Engine as _;
+
+// File order (§7-module-map §3): §1 tunables → §2 types → §4 `feed` entry →
+// §5 protocol handlers → §7 screen/bbox helpers.
+
+// §1 Tunables.
+
+/// Placeholder character kitty reserves for virtual image placement.
+const PLACEHOLDER: char = '\u{10EEEE}';
+
+/// Images retained per pane. Album art retransmits on every track change, so
+/// this must be bounded or a long session leaks memory (and GPU textures).
+const MAX_IMAGES: usize = 24;
+
+/// Cap on a single in-progress control string, so a broken or hostile stream
+/// cannot grow the reassembly buffer without bound.
+const MAX_APC: usize = 8 * 1024 * 1024;
+
+// §2 Types.
+
+/// One decoded image, keyed by its protocol id.
+struct Image {
+    width: u32,
+    height: u32,
+    rgba: Arc<Vec<u8>>,
+    /// Bumped on every (re)transmission, so the GPU cache re-uploads on change.
+    generation: u64,
+}
+
+/// A direct (`a=p`/`a=T`) placement at an absolute grid cell.
+struct Placement {
+    image_id: u32,
+    col: u16,
+    row: u16,
+    /// `0` means "derive from the image pixel size and the cell size".
+    cols: u16,
+    rows: u16,
+    /// Drawn on the alternate screen (full-screen app) rather than the main
+    /// one, so it is only shown while that screen is active.
+    alt: bool,
+}
+
+/// One image ready to draw: pixel data plus the cell rectangle it covers.
+pub struct PaneGraphic {
+    /// Stable identity for the GPU texture cache (`pane`, image, generation).
+    pub key: u64,
+    /// Kitty image id this placement belongs to (diagnostics/status).
+    pub image_id: u32,
+    /// Absolute cell rectangle `(x, y, width, height)` on the screen.
+    pub cells: (u16, u16, u16, u16),
+    pub image: Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A partially parsed graphics command (chunked transmissions).
+#[derive(Default, Clone)]
+struct Control {
+    action: Option<char>,
+    format: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    id: Option<u32>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    more: bool,
+    virtual_placement: bool,
+    compression: bool,
+    delete: Option<char>,
+}
+
+/// A transmission whose payload is still arriving (`m=1` chunks).
+struct PendingTx {
+    control: Control,
+    data: String,
+}
+
+/// Per-pane image store + control-string parser.
+#[derive(Default)]
+pub struct KittyStore {
+    images: HashMap<u32, Image>,
+    /// Low 24 bits of an id (its foreground colour) -> full id, so placeholder
+    /// cells can resolve the image they name.
+    color: HashMap<u32, u32>,
+    /// Insertion order of ids, for eviction.
+    order: Vec<u32>,
+    placements: Vec<Placement>,
+    /// Incomplete control string kept across `feed` calls.
+    buffer: Vec<u8>,
+    pending: Option<PendingTx>,
+    /// Monotonic generation, bumped whenever any image changes.
+    generation: u64,
+    /// Counter for synthetic ids of protocol-less images (iTerm2), whose
+    /// sequence carries no id.
+    next_direct: u32,
+    /// Whether the pane is on the alternate screen, tracked across `feed` so
+    /// screen switches can drop that screen's placements.
+    alt_screen: bool,
+}
+
+impl KittyStore {
+    /// Fresh, empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // §4 `feed` entry — the reader calls this once per PTY chunk.
+
+    /// Consume raw PTY output: forward plain bytes to `parser` and intercept
+    /// image sequences between them, returning any reply the app is waiting
+    /// for (kitty capability queries). Interleaving matters — an iTerm2 image
+    /// is anchored to the cursor at the exact point its sequence is written,
+    /// so the parser must have processed everything before it first.
+    pub fn feed(&mut self, bytes: &[u8], parser: &mut vt100::Parser) -> Vec<u8> {
+        let mut data = std::mem::take(&mut self.buffer);
+        data.extend_from_slice(bytes);
+        let mut replies = Vec::new();
+        let mut fed = 0usize; // data[..fed] already handed to the parser
+        let mut i = 0usize;
+        let mut complete = true;
+        while i + 1 < data.len() {
+            let kind = graphics_start(&data[i..]);
+            match kind {
+                Start::No => i += 1,
+                // A possible OSC-1337 head split mid-prefix: wait for more.
+                Start::OscMaybe => {
+                    complete = false;
+                    break;
+                }
+                Start::Apc | Start::Osc => {
+                    parser.process(&data[fed..i]);
+                    // Images are placed on the screen that is active when they
+                    // arrive, so settle the screen state before handling them.
+                    self.sync_screen(parser.screen());
+                    fed = i;
+                    match find_string_end(&data[i + 2..]) {
+                        Some((end, term)) => {
+                            let body = &data[i + 2..i + 2 + end];
+                            let cursor = parser.screen().cursor_position();
+                            match kind {
+                                Start::Apc => self.handle_apc(body, cursor, &mut replies),
+                                _ => self.handle_osc(body, cursor),
+                            }
+                            i += 2 + end + term;
+                            fed = i;
+                        }
+                        // Unterminated (split across reads): keep it.
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // A lone trailing `ESC` may head a sequence split across reads; hold it
+        // back instead of feeding it and then missing the sequence.
+        let tail = if !complete {
+            fed
+        } else if data.last() == Some(&0x1b) {
+            data.len() - 1
+        } else {
+            data.len()
+        };
+        parser.process(&data[fed..tail]);
+        self.sync_screen(parser.screen());
+        self.buffer = data[tail..].to_vec();
+        if self.buffer.len() > MAX_APC {
+            self.buffer.clear();
+        }
+        replies
+    }
+
+    // §5 Protocol handlers.
+
+    /// Track alternate-screen switches. Full-screen apps (yazi, vim) draw their
+    /// previews on the alternate screen and often never send a kitty delete on
+    /// exit; the terminal discards that screen, so its placements must go too.
+    /// Placements made on the main screen are kept and hidden while alternate.
+    fn sync_screen(&mut self, screen: &vt100::Screen) {
+        let alt = screen.alternate_screen();
+        if alt == self.alt_screen {
+            return;
+        }
+        self.alt_screen = alt;
+        self.placements.retain(|p| !p.alt);
+    }
+
+    /// Dispatch one complete APC body (bytes between `ESC _` and the
+    /// terminator). Only graphics commands (`G…`) are handled.
+    fn handle_apc(&mut self, body: &[u8], cursor: (u16, u16), replies: &mut Vec<u8>) {
+        log::debug!(
+            "kitty: apc {} bytes head={:?}",
+            body.len(),
+            String::from_utf8_lossy(&body[..body.len().min(48)])
+        );
+        if body.first() != Some(&b'G') {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&body[1..]) else {
+            return;
+        };
+        let (control_str, payload) = match text.split_once(';') {
+            Some((c, p)) => (c, p),
+            None => (text, ""),
+        };
+        let control = parse_control(control_str);
+        match control.action {
+            Some('q') => self.answer_query(&control, replies),
+            Some('t') | Some('T') | Some('f') => self.transmit(&control, payload, cursor),
+            Some('p') => self.put(&control, cursor),
+            Some('d') => self.delete(&control),
+            // A continuation chunk (`m=…` only) carries no action; it belongs
+            // to the in-flight transmission, if there is one.
+            None if self.pending.is_some() => self.transmit(&control, payload, cursor),
+            _ => {}
+        }
+    }
+
+    /// Capability query: answer `OK` for a plain probe, `EINVAL` for the
+    /// `o=z` compression probe (termrs does not inflate, so it must never
+    /// claim to).
+    fn answer_query(&self, control: &Control, replies: &mut Vec<u8>) {
+        let id = control.id.unwrap_or(31);
+        let body = if control.compression || id == 32 {
+            format!("\x1b_Gi={id};EINVAL\x1b\\")
+        } else {
+            format!("\x1b_Gi={id};OK\x1b\\")
+        };
+        replies.extend_from_slice(body.as_bytes());
+    }
+
+    /// Reassemble a (possibly chunked) image transmission and store it.
+    fn transmit(&mut self, control: &Control, payload: &str, cursor: (u16, u16)) {
+        if control.more {
+            let p = self.pending.get_or_insert_with(|| PendingTx {
+                control: control.clone(),
+                data: String::new(),
+            });
+            // Only the first chunk carries id/format/dimensions.
+            if control.id.is_some() {
+                p.control = control.clone();
+            }
+            p.data.push_str(payload);
+            return;
+        }
+        let (ctrl, data) = match self.pending.take() {
+            Some(mut p) => {
+                p.data.push_str(payload);
+                (p.control, p.data)
+            }
+            None => (control.clone(), payload.to_string()),
+        };
+        if self.store(&ctrl, &data) && ctrl.action == Some('T') && !ctrl.virtual_placement {
+            self.add_placement(&ctrl, cursor);
+        }
+    }
+
+    /// Place an already-transmitted image (`a=p`) at the cursor.
+    fn put(&mut self, control: &Control, cursor: (u16, u16)) {
+        if control.id.is_some() {
+            self.add_placement(control, cursor);
+        }
+    }
+
+    /// Delete images (`a=d`): `d=a` clears all, otherwise drop the named id.
+    fn delete(&mut self, control: &Control) {
+        match control.delete {
+            Some('a') | Some('A') => {
+                self.images.clear();
+                self.color.clear();
+                self.order.clear();
+                self.placements.clear();
+            }
+            _ => {
+                if let Some(id) = control.id {
+                    self.remove_image(id);
+                    self.placements.retain(|p| p.image_id != id);
+                }
+            }
+        }
+    }
+
+    /// Handle one iTerm2 inline-image sequence (`1337;File=<args>:<base64>`).
+    /// Only `inline=1` images are drawn; the placement is anchored at the
+    /// cursor. `width`/`height` given as bare numbers are cell counts; the
+    /// `NNNpx` form (`ratatui-image`) is ignored and the size derived from the
+    /// image, which was already sized to fit its area.
+    fn handle_osc(&mut self, body: &[u8], cursor: (u16, u16)) {
+        let Ok(text) = std::str::from_utf8(body) else {
+            return;
+        };
+        let Some(rest) = text.strip_prefix("1337;File=") else {
+            return;
+        };
+        let Some((args, b64)) = rest.split_once(':') else {
+            return;
+        };
+        let mut inline = false;
+        let mut cols = 0u16;
+        let mut rows = 0u16;
+        for kv in args.split(';') {
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            match k {
+                "inline" => inline = v.trim() == "1",
+                "width" => cols = parse_cell_dim(v).unwrap_or(0),
+                "height" => rows = parse_cell_dim(v).unwrap_or(0),
+                _ => {}
+            }
+        }
+        if !inline {
+            return;
+        }
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            return;
+        };
+        let Ok(img) = image::load_from_memory(&raw) else {
+            return;
+        };
+        let rgba = img.to_rgba8();
+        let (width, height) = (rgba.width(), rgba.height());
+        if width == 0 || height == 0 {
+            return;
+        }
+        let id = self.fresh_direct_id();
+        self.store_direct(id, width, height, rgba.into_raw());
+        let (row, col) = cursor;
+        // One image per cell position: a redraw replaces the previous one.
+        self.placements.retain(|p| !(p.col == col && p.row == row));
+        self.placements.push(Placement {
+            image_id: id,
+            col,
+            row,
+            cols,
+            rows,
+            alt: self.alt_screen,
+        });
+        if self.placements.len() > MAX_IMAGES {
+            self.placements.remove(0);
+        }
+        log::debug!("iterm2: image {id} {width}x{height} at ({col},{row})");
+    }
+
+    /// Next synthetic id for a protocol-less image (iTerm2). The high bit keeps
+    /// it clear of kitty's random ids in practice.
+    fn fresh_direct_id(&mut self) -> u32 {
+        self.next_direct = self.next_direct.wrapping_add(1);
+        0x8000_0000 | (self.next_direct & 0x7fff_ffff)
+    }
+
+    /// Store an already-decoded image (no colour alias: iTerm2 has no
+    /// placeholders).
+    fn store_direct(&mut self, id: u32, width: u32, height: u32, rgba: Vec<u8>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.remove_image(id);
+        self.order.push(id);
+        self.images.insert(
+            id,
+            Image {
+                width,
+                height,
+                rgba: Arc::new(rgba),
+                generation: self.generation,
+            },
+        );
+        while self.order.len() > MAX_IMAGES {
+            let old = self.order.remove(0);
+            self.remove_image(old);
+        }
+    }
+
+    /// Decode and store the payload described by `control`. Returns whether an
+    /// image was stored (so `a=T` only places what exists).
+    fn store(&mut self, control: &Control, data: &str) -> bool {
+        let Some(id) = control.id else { return false };
+        // `o=z` is never accepted (the query replies EINVAL), but if a client
+        // sends it anyway there is no inflater here: skip rather than store
+        // garbage.
+        if control.compression {
+            return false;
+        }
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            return false;
+        };
+        let Some((width, height, rgba)) = decode(&raw, control) else {
+            return false;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.color.remove(&low24(id));
+        self.remove_image(id);
+        self.color.insert(low24(id), id);
+        self.order.push(id);
+        self.images.insert(
+            id,
+            Image {
+                width,
+                height,
+                rgba: Arc::new(rgba),
+                generation: self.generation,
+            },
+        );
+        while self.order.len() > MAX_IMAGES {
+            let old = self.order.remove(0);
+            self.remove_image(old);
+        }
+        log::info!(
+            "kitty: image {id} {width}x{height} (f{}) stored ({} retained)",
+            control.format.unwrap_or(32),
+            self.images.len()
+        );
+        true
+    }
+
+    /// Forget one image and its colour alias.
+    fn remove_image(&mut self, id: u32) {
+        self.images.remove(&id);
+        self.color.remove(&low24(id));
+        self.order.retain(|&x| x != id);
+    }
+
+    /// Record a direct placement at `cursor`.
+    fn add_placement(&mut self, control: &Control, cursor: (u16, u16)) {
+        let Some(id) = control.id else { return };
+        if !self.images.contains_key(&id) {
+            return;
+        }
+        let (row, col) = cursor;
+        self.placements.retain(|p| p.image_id != id);
+        self.placements.push(Placement {
+            image_id: id,
+            col,
+            row,
+            cols: control.cols.unwrap_or(0),
+            rows: control.rows.unwrap_or(0),
+            alt: self.alt_screen,
+        });
+        // Bound placements too (a runaway app could otherwise grow this).
+        if self.placements.len() > MAX_IMAGES {
+            self.placements.remove(0);
+        }
+    }
+
+    // §7 Screen scan + geometry helpers.
+
+    /// Images to draw for `screen`, anchored to the pane's `inner` cell
+    /// rectangle. `cell_px` sizes images placed directly (no `c`/`r` given).
+    pub fn graphics(
+        &self,
+        screen: &vt100::Screen,
+        pane_id: usize,
+        inner: (u16, u16, u16, u16),
+        cell_px: (u32, u32),
+    ) -> Vec<PaneGraphic> {
+        let mut out = Vec::new();
+        self.placeholders(screen, pane_id, inner, &mut out);
+        self.direct(screen.alternate_screen(), pane_id, inner, cell_px, &mut out);
+        out
+    }
+
+    /// Group placeholder cells by the image id encoded in their foreground
+    /// colour and map each group's bounding box onto its image.
+    fn placeholders(
+        &self,
+        screen: &vt100::Screen,
+        pane_id: usize,
+        inner: (u16, u16, u16, u16),
+        out: &mut Vec<PaneGraphic>,
+    ) {
+        let (rows, cols) = screen.size();
+        // colour -> inclusive bounding box (minx, miny, maxx, maxy).
+        let mut boxes: HashMap<u32, (u16, u16, u16, u16)> = HashMap::new();
+        for row in 0..rows {
+            for col in 0..cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                if !cell.contents().starts_with(PLACEHOLDER) {
+                    continue;
+                }
+                let vt100::Color::Rgb(r, g, b) = cell.fgcolor() else {
+                    continue;
+                };
+                let key = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+                let e = boxes.entry(key).or_insert((col, row, col, row));
+                e.0 = e.0.min(col);
+                e.1 = e.1.min(row);
+                e.2 = e.2.max(col);
+                e.3 = e.3.max(row);
+            }
+        }
+        for (color, (minx, miny, maxx, maxy)) in boxes {
+            let Some(&id) = self.color.get(&color) else {
+                continue;
+            };
+            let Some(img) = self.images.get(&id) else {
+                continue;
+            };
+            out.push(PaneGraphic {
+                key: graphic_key(pane_id, id, img.generation),
+                image_id: id,
+                cells: (
+                    inner.0.saturating_add(minx),
+                    inner.1.saturating_add(miny),
+                    maxx - minx + 1,
+                    maxy - miny + 1,
+                ),
+                image: img.rgba.clone(),
+                width: img.width,
+                height: img.height,
+            });
+        }
+    }
+
+    /// Emit direct placements anchored at their captured cursor cell.
+    fn direct(
+        &self,
+        alt: bool,
+        pane_id: usize,
+        inner: (u16, u16, u16, u16),
+        cell_px: (u32, u32),
+        out: &mut Vec<PaneGraphic>,
+    ) {
+        for p in self.placements.iter().filter(|p| p.alt == alt) {
+            let Some(img) = self.images.get(&p.image_id) else {
+                continue;
+            };
+            let (cols, rows) = if p.cols > 0 && p.rows > 0 {
+                (p.cols, p.rows)
+            } else {
+                (
+                    div_ceil_u32(img.width, cell_px.0.max(1)).min(u16::MAX as u32) as u16,
+                    div_ceil_u32(img.height, cell_px.1.max(1)).min(u16::MAX as u32) as u16,
+                )
+            };
+            out.push(PaneGraphic {
+                key: graphic_key(pane_id, p.image_id, img.generation),
+                image_id: p.image_id,
+                cells: (
+                    inner.0.saturating_add(p.col),
+                    inner.1.saturating_add(p.row),
+                    cols.max(1),
+                    rows.max(1),
+                ),
+                image: img.rgba.clone(),
+                width: img.width,
+                height: img.height,
+            });
+        }
+    }
+
+    /// Number of images retained (tests).
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.images.len()
+    }
+}
+
+// §7 Pure helpers.
+
+/// Parse a comma-separated `key=value,…` control string.
+fn parse_control(s: &str) -> Control {
+    let mut c = Control::default();
+    for kv in s.split(',') {
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        match k {
+            "a" => c.action = v.chars().next(),
+            "f" => c.format = v.parse().ok(),
+            "s" => c.width = v.parse().ok(),
+            "v" => c.height = v.parse().ok(),
+            "i" | "I" => c.id = v.parse().ok(),
+            "c" => c.cols = v.parse().ok(),
+            "r" => c.rows = v.parse().ok(),
+            "m" => c.more = v == "1",
+            "U" => c.virtual_placement = v == "1",
+            "o" => c.compression = v == "z",
+            "d" => c.delete = v.chars().next(),
+            _ => {}
+        }
+    }
+    c
+}
+
+/// Decode an image payload to tightly packed RGBA. Supports the raw formats
+/// kitty apps actually send (`f=24` RGB, `f=32` RGBA) plus PNG (`f=100`).
+fn decode(raw: &[u8], control: &Control) -> Option<(u32, u32, Vec<u8>)> {
+    match control.format.unwrap_or(32) {
+        24 => {
+            let (w, h) = dims(control)?;
+            let need = (w as usize) * (h as usize) * 3;
+            if raw.len() < need {
+                return None;
+            }
+            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for px in raw[..need].chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            Some((w, h, out))
+        }
+        32 => {
+            let (w, h) = dims(control)?;
+            let need = (w as usize) * (h as usize) * 4;
+            if raw.len() < need {
+                return None;
+            }
+            Some((w, h, raw[..need].to_vec()))
+        }
+        100 => {
+            let img = image::load_from_memory(raw).ok()?.to_rgba8();
+            Some((img.width(), img.height(), img.into_raw()))
+        }
+        _ => None,
+    }
+}
+
+/// Source dimensions from a control string, both present and non-zero.
+fn dims(control: &Control) -> Option<(u32, u32)> {
+    match (control.width, control.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+        _ => None,
+    }
+}
+
+/// What an escape sequence at the current position is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// Not a graphics sequence (ordinary byte).
+    No,
+    /// Kitty graphics: APC (`ESC _`).
+    Apc,
+    /// iTerm2 inline image: OSC `1337;File=…`.
+    Osc,
+    /// An `ESC ]` that might become the `1337;File=` head with more bytes.
+    OscMaybe,
+}
+
+/// Prefix that distinguishes the iTerm2 image OSC from other OSC sequences.
+const OSC_IMAGE_PREFIX: &[u8] = b"1337;File=";
+
+/// Classify the escape sequence starting at `data[0]` (which must be `ESC`).
+fn graphics_start(data: &[u8]) -> Start {
+    if data.len() < 2 || data[0] != 0x1b {
+        return Start::No;
+    }
+    match data[1] {
+        b'_' => Start::Apc,
+        b']' => match classify_osc(&data[2..]) {
+            Some(true) => Start::Osc,
+            Some(false) => Start::No,
+            None => Start::OscMaybe,
+        },
+        _ => Start::No,
+    }
+}
+
+/// Whether the OSC body is (or could still become) the iTerm2 image sequence.
+/// `None` means the bytes seen so far are a prefix of `1337;File=`.
+fn classify_osc(rest: &[u8]) -> Option<bool> {
+    if rest.len() >= OSC_IMAGE_PREFIX.len() {
+        Some(&rest[..OSC_IMAGE_PREFIX.len()] == OSC_IMAGE_PREFIX)
+    } else if OSC_IMAGE_PREFIX.starts_with(rest) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// A bare integer counts as a cell dimension; `NNNpx`/`NNN%`/`auto` do not.
+fn parse_cell_dim(v: &str) -> Option<u16> {
+    let v = v.trim();
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        v.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Locate the end of an APC string, returning `(payload_len, terminator_len)`.
+/// Terminators are ST (`ESC \`) or BEL.
+fn find_string_end(s: &[u8]) -> Option<(usize, usize)> {
+    let mut j = 0usize;
+    while j < s.len() {
+        match s[j] {
+            0x07 => return Some((j, 1)),
+            0x1b if s.get(j + 1) == Some(&b'\\') => return Some((j, 2)),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Low 24 bits of an id, as carried in a placeholder's foreground colour.
+fn low24(id: u32) -> u32 {
+    id & 0x00ff_ffff
+}
+
+/// Stable GPU-cache key for one (pane, image, generation) triple.
+fn graphic_key(pane_id: usize, image_id: u32, generation: u64) -> u64 {
+    // SplitMix-style mix keeps ids from different panes from colliding.
+    let mut x = (pane_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= (image_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= generation.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x
+}
+
+/// `a / b` rounded up.
+fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    a.div_ceil(b)
+}
+
+#[cfg(test)]
+#[path = "../test/kitty_tests.rs"]
+mod tests;

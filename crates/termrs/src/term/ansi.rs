@@ -155,6 +155,10 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
         // OSC: ESC ] payload terminated by BEL or ESC \.
         Some(']') => {
             chars.next();
+            // Only the prompt marker (OSC 133;A) is classified, so cap the
+            // captured payload: image OSCs (iTerm2 `1337;File=`) can carry a
+            // megabyte of base64 that must not be copied into a String here.
+            const KEEP: usize = 16;
             let mut payload = String::new();
             loop {
                 match chars.next() {
@@ -167,10 +171,32 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
                         }
                         break;
                     }
-                    Some(c) => payload.push(c),
+                    Some(c) if payload.len() < KEEP => payload.push(c),
+                    Some(_) => {}
                 }
             }
             payload == "133;A"
+        }
+        // String controls: APC (ESC _), DCS (ESC P), SOS (ESC X), PM (ESC ^).
+        // Their payloads (e.g. kitty graphics image data) run until BEL or ST
+        // and must be swallowed whole, or the raw payload would leak into the
+        // yank buffer as text.
+        Some('_') | Some('P') | Some('X') | Some('^') => {
+            chars.next();
+            loop {
+                match chars.next() {
+                    None => break,
+                    Some('\x07') => break,
+                    Some('\x1b') => {
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+            false
         }
         // Charset / misc 3-byte sequences: ESC ( X, ESC ) X, ESC # X.
         Some('(') | Some(')') | Some('#') => {

@@ -16,6 +16,7 @@ use crate::font::FontEntry;
 use crate::image_view::ImageView;
 use crate::keys::{self, Key, KeyKind, KeyPress, Mods};
 use crate::layout::LayoutFile;
+use crate::pty::{ScreenFormat, ScreenSource};
 use crate::scrollback::ScrollbackView;
 use crate::workspace::{Direction, SplitDir, Workspace};
 
@@ -106,6 +107,7 @@ struct ClosingPane {
 pub enum WsAction {
     Switch(usize),
     New,
+    CloneCurrent,
     CloseCurrent,
     RenameCurrent,
     /// Open the saved-command database picker.
@@ -177,6 +179,7 @@ pub enum Command {
     ResizeUp,
     ResizeDown,
     NewWorkspace,
+    CloneWorkspace,
     CloseWorkspace,
     RenameWorkspace,
     RenamePane,
@@ -236,6 +239,7 @@ impl Command {
         (Command::ResizeUp, "Resize pane up"),
         (Command::ResizeDown, "Resize pane down"),
         (Command::NewWorkspace, "New workspace"),
+        (Command::CloneWorkspace, "Clone workspace"),
         (Command::CloseWorkspace, "Close workspace"),
         (Command::RenameWorkspace, "Rename workspace"),
         (Command::RenamePane, "Rename Pane"),
@@ -2074,6 +2078,31 @@ impl App {
         self.image.as_mut().map(|i| std::mem::take(&mut i.rgba))
     }
 
+    /// Kitty graphics for every visible pane of the current workspace,
+    /// anchored to each pane's inner cell rectangle. The window host turns the
+    /// cell rects into physical pixels and uploads the textures. Panes keep
+    /// their pixel data behind an `Arc`, so this is cheap to call per frame.
+    pub fn graphics(&self) -> Vec<crate::kitty::PaneGraphic> {
+        let mut out = Vec::new();
+        let ws = self.ws();
+        // Only the panes actually on screen: when zoomed that is just the
+        // maximized pane (its neighbours are hidden, so their art would leak).
+        let visible: Vec<usize> = match ws.zoomed() {
+            Some(id) => vec![id],
+            None => ws.leaf_ids(),
+        };
+        for id in visible {
+            let Some(pane) = ws.pane(id) else { continue };
+            let Some(rect) = ws.pane_rect(id) else { continue };
+            let inner = Block::default().borders(Borders::ALL).inner(rect);
+            if inner.width == 0 || inner.height == 0 {
+                continue;
+            }
+            out.extend(pane.graphics(id, (inner.x, inner.y, inner.width, inner.height)));
+        }
+        out
+    }
+
     /// Poll every workspace (background panes keep running). Returns true when
     /// anything changed that the next frame should show, so the event loop can
     /// skip the (expensive) redraw when the app is idle.
@@ -2082,7 +2111,9 @@ impl App {
         // dropping a workspace never shifts an unprocessed index.
         let mut deaths = Vec::new();
         let activity_before: u64 = self.workspaces.iter().map(|w| w.activity).sum();
+        let theme_bg = self.theme.bg;
         for (i, w) in self.workspaces.iter_mut().enumerate() {
+            w.set_theme_bg(theme_bg);
             for id in w.poll_panes() {
                 deaths.push((i, id));
             }
@@ -2125,19 +2156,35 @@ impl App {
                 crate::server::ServerCommand::RunCommand(cmd) => {
                     self.handle_http_command(&cmd);
                 }
-                crate::server::ServerCommand::GetStatus => {
-                    let text = self.get_terminal_text();
+                crate::server::ServerCommand::GetStatus { ansi } => {
+                    let format = if ansi { ScreenFormat::Ansi } else { ScreenFormat::Plain };
+                    let text = self.focused_screen_text(format);
                     if let Some(tx) = &self.http_status_tx
                         && let Err(e) = tx.send(text) {
                             log::debug!("http: status reply dropped: {e}");
                         }
                 }
-                crate::server::ServerCommand::GetScreenshot => {
-                    let png = self.get_terminal_screenshot();
-                    if let Some(tx) = &self.http_screenshot_tx
-                        && let Err(e) = tx.send(png) {
-                            log::debug!("http: screenshot reply dropped: {e}");
+                crate::server::ServerCommand::GetPanes => {
+                    let json = self.panes_json();
+                    if let Some(tx) = &self.http_status_tx
+                        && let Err(e) = tx.send(json) {
+                            log::debug!("http: panes reply dropped: {e}");
                         }
+                }
+                crate::server::ServerCommand::GetScreenshot => {
+                    // Pixel extraction reads the pane's vt100 screen and must
+                    // run here; the PNG encode is CPU-bound, so it runs on a
+                    // worker thread to keep the UI responsive.
+                    let img = self.screenshot_image(self.ws().focused);
+                    if let Some(tx) = self.http_screenshot_tx.clone() {
+                        let rt = self.rt.clone();
+                        rt.spawn_blocking(move || {
+                            let png = img.map(|i| encode_png(&i)).unwrap_or_default();
+                            if let Err(e) = tx.send(png) {
+                                log::debug!("http: screenshot reply dropped: {e}");
+                            }
+                        });
+                    }
                 }
                 crate::server::ServerCommand::Quit => {
                     self.should_quit = true;
@@ -2239,85 +2286,84 @@ impl App {
         p.write(&buf);
     }
 
-    /// Get the terminal text content of the focused pane.
-    fn get_terminal_text(&self) -> String {
+    /// Focused pane's screen in `format`, for remote clients (HTTP/MCP).
+    fn focused_screen_text(&self, format: ScreenFormat) -> String {
         let ws = self.ws();
-        let pane = match ws.pane(ws.focused) {
-            Some(p) => p,
-            None => return String::new(),
-        };
-        let screen = pane.screen();
-        let (rows, cols) = screen.size();
-        let mut lines = Vec::new();
-        for r in 0..rows {
-            let mut line = String::new();
-            for c in 0..cols {
-                let cell = screen.cell(r, c);
-                let text = cell.map(|c| c.contents()).unwrap_or("");
-                if text.is_empty() {
-                    line.push(' ');
-                } else {
-                    line.push_str(text);
-                }
-            }
-            lines.push(line.trim_end().to_string());
+        match ws.pane(ws.focused) {
+            Some(p) => p.screen_text(format),
+            None => String::new(),
         }
-        lines.join("\n")
     }
 
-    /// Get a PNG screenshot of the terminal.
-    fn get_terminal_screenshot(&self) -> Vec<u8> {
-        self.screenshot_pane(self.ws().focused)
+    /// JSON document of every pane in every workspace, each with its ANSI
+    /// screen text. Powers the HTTP `GET /panes` overview.
+    fn panes_json(&self) -> String {
+        let panes: Vec<serde_json::Value> = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .flat_map(|(wi, ws)| {
+                ws.leaf_ids().into_iter().filter_map(move |id| {
+                    let p = ws.pane(id)?;
+                    let (rows, cols) = p.screen().size();
+                    // Kitty images this pane's programs drew (self-contained
+                    // status: transmission -> store -> placeholder mapping).
+                    let graphics: Vec<serde_json::Value> = p
+                        .graphics(id, (0, 0, cols, rows))
+                        .iter()
+                        .map(|g| {
+                            serde_json::json!({
+                                "image_id": g.image_id,
+                                "cells": [g.cells.0, g.cells.1, g.cells.2, g.cells.3],
+                                "px": [g.width, g.height],
+                            })
+                        })
+                        .collect();
+                    Some(serde_json::json!({
+                        "pane_id": id,
+                        "workspace": ws.name,
+                        "workspace_index": wi,
+                        "focused": wi == self.current && ws.focused == id,
+                        "alive": !p.dead,
+                        "title": p.title,
+                        "rows": rows,
+                        "cols": cols,
+                        "ansi": p.screen_text(ScreenFormat::Ansi),
+                        "graphics": graphics,
+                    }))
+                })
+            })
+            .collect();
+        serde_json::json!({ "panes": panes }).to_string()
     }
 
-    /// PNG of any pane's current screen (used by the HTTP server and MCP).
-    fn screenshot_pane(&self, pane_id: usize) -> Vec<u8> {
-        let pane = match self.find_pane(pane_id) {
-            Some(p) => p,
-            None => return Vec::new(),
-        };
+    /// RGBA image of any pane's current screen, one pixel per cell
+    /// (`None` when the pane is gone). Built on the UI thread because it
+    /// reads the live vt100 screen.
+    fn screenshot_image(&self, pane_id: usize) -> Option<image::RgbaImage> {
+        let pane = self.find_pane(pane_id)?;
         let screen = pane.screen();
         let (rows, cols) = screen.size();
-        let width = cols as u32;
-        let height = rows as u32;
+        let (width, height) = (cols as u32, rows as u32);
         let mut img = image::RgbaImage::new(width, height);
         for y in 0..height {
             for x in 0..width {
-                let cell = screen.cell(y as u16, x as u16);
-                let fg = cell.map(|c| c.fgcolor()).unwrap_or(vt100::Color::Default);
-                let color = match fg {
-                    vt100::Color::Default => [0, 0, 0, 255],
-                    vt100::Color::Idx(i) => {
-                        let colors = [
-                            [0, 0, 0, 255],
-                            [128, 0, 0, 255],
-                            [0, 128, 0, 255],
-                            [128, 128, 0, 255],
-                            [0, 0, 128, 255],
-                            [128, 0, 128, 255],
-                            [0, 128, 128, 255],
-                            [192, 192, 192, 255],
-                            [128, 128, 128, 255],
-                            [255, 0, 0, 255],
-                            [0, 255, 0, 255],
-                            [255, 255, 0, 255],
-                            [0, 0, 255, 255],
-                            [255, 0, 255, 255],
-                            [0, 255, 255, 255],
-                            [255, 255, 255, 255],
-                        ];
-                        colors.get(i as usize).copied().unwrap_or([0, 0, 0, 255])
-                    }
-                    vt100::Color::Rgb(r, g, b) => [r, g, b, 255],
-                };
-                img.put_pixel(x, y, image::Rgba(color));
+                let fg = screen
+                    .cell(y as u16, x as u16)
+                    .map(|c| c.fgcolor())
+                    .unwrap_or(vt100::Color::Default);
+                img.put_pixel(x, y, image::Rgba(fg_rgba(fg)));
             }
         }
-        let mut buf = Vec::new();
-        if let Err(e) = img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png) {
-            log::warn!("screenshot: PNG encode failed: {e}");
-        }
-        buf
+        Some(img)
+    }
+
+    /// PNG of any pane's current screen (MCP path; the HTTP path encodes on a
+    /// worker thread instead). Empty when the pane is gone or encoding fails.
+    fn screenshot_pane(&self, pane_id: usize) -> Vec<u8> {
+        self.screenshot_image(pane_id)
+            .map(|i| encode_png(&i))
+            .unwrap_or_default()
     }
 
     /// Find a pane by id in any workspace (MCP servers target a fixed pane,
@@ -2447,11 +2493,11 @@ impl App {
                 None => R::Err(format!("pane {pane_id} is gone")),
             },
             K::Screen => match self.find_pane(pane_id) {
-                Some(p) => R::Text(p.grid_lines().join("\n")),
+                Some(p) => R::Text(p.screen_text(ScreenFormat::Plain)),
                 None => R::Err(format!("pane {pane_id} is gone")),
             },
             K::ScreenAnsi => match self.find_pane(pane_id) {
-                Some(p) => R::Text(p.grid_lines_ansi().join("\n")),
+                Some(p) => R::Text(p.screen_text(ScreenFormat::Ansi)),
                 None => R::Err(format!("pane {pane_id} is gone")),
             },
             K::Screenshot => {
@@ -4197,6 +4243,7 @@ impl App {
                 "Actions",
                 vec![
                     MenuItem::item("New workspace", WsAction::New),
+                    MenuItem::item("Clone current workspace", WsAction::CloneCurrent),
                     MenuItem::item("Close current workspace", WsAction::CloseCurrent),
                     MenuItem::item("Rename current workspace", WsAction::RenameCurrent),
                 ],
@@ -4310,6 +4357,7 @@ impl App {
         match action {
             WsAction::Switch(i) => self.switch_to(i),
             WsAction::New => self.new_workspace(),
+            WsAction::CloneCurrent => self.clone_current_workspace(),
             WsAction::CloseCurrent => self.close_current_workspace(),
             WsAction::RenameCurrent => {
                 self.prompt = Some(Prompt::open(PromptKind::RenameWorkspace));
@@ -4676,6 +4724,7 @@ impl App {
             Command::ResizeUp => self.resize_focused(Direction::Up),
             Command::ResizeDown => self.resize_focused(Direction::Down),
             Command::NewWorkspace => self.new_workspace(),
+            Command::CloneWorkspace => self.clone_current_workspace(),
             Command::CloseWorkspace => self.close_current_workspace(),
             Command::RenameWorkspace => {
                 self.prompt = Some(Prompt::open(PromptKind::RenameWorkspace));
@@ -4917,12 +4966,12 @@ impl App {
 
     /// Which group's dropdown is currently rendered: derived from the
     /// highlighted action, since our actions are partitioned by group
-    /// (`Switch` = Workspaces, `New/CloseCurrent/RenameCurrent` = Actions,
+    /// (`Switch` = Workspaces, `New/CloneCurrent/CloseCurrent/RenameCurrent` = Actions,
     /// the rest = Commands).
     fn menu_dropdown_group(&self) -> Option<usize> {
         match self.menu.highlight().and_then(|item| item.data.clone()) {
             Some(WsAction::Switch(_)) => Some(0),
-            Some(WsAction::New | WsAction::CloseCurrent | WsAction::RenameCurrent) => Some(1),
+            Some(WsAction::New | WsAction::CloneCurrent | WsAction::CloseCurrent | WsAction::RenameCurrent) => Some(1),
             Some(WsAction::SavedCommands | WsAction::NewCommand | WsAction::ImportCheat) => Some(2),
             None => None,
         }
@@ -5599,27 +5648,62 @@ impl App {
 
     /// Create workspace `ws-N` and switch to it.
     fn new_workspace(&mut self) {
-        // Reuse the smallest free `ws-N` number instead of counting up.
-        let mut n = 1usize;
-        while self.workspaces.iter().any(|w| w.name == format!("ws-{n}")) {
-            n += 1;
-        }
+        let name = self.next_workspace_name();
         let shell = self.config.general.shell.clone();
         let sb = self.config.general.scrollback;
         let rt = self.rt.clone();
         let wake = self.wake.clone();
-        match Workspace::new(format!("ws-{n}"), &shell, sb, &rt, &wake) {
+        match Workspace::new(name.clone(), &shell, sb, &rt, &wake) {
             Ok(ws) => {
                 self.workspaces.push(ws);
                 self.current = self.workspaces.len() - 1;
                 self.ws_mut().mark_seen();
-                self.status = format!("workspace ws-{n}");
+                self.status = format!("workspace {name}");
                 let fid = self.ws().focused;
                 self.queue_fx(fid, FxKind::Fresh);
-                log::info!("new workspace ws-{n}");
+                log::info!("new workspace {name}");
             }
             Err(e) => self.status = format!("workspace failed: {e}"),
         }
+    }
+
+    /// Clone the current workspace: the same split tree and every pane's
+    /// directory, rebuilt as fresh shells. The clone is named `ws-N` and
+    /// becomes the current workspace.
+    fn clone_current_workspace(&mut self) {
+        let Some(src) = self.workspaces.get(self.current) else {
+            return;
+        };
+        let tree = src.tree_layout();
+        let dirs = src.leaf_cwds();
+        let name = self.next_workspace_name();
+        let shell = self.config.general.shell.clone();
+        let sb = self.config.general.scrollback;
+        let rt = self.rt.clone();
+        let wake = self.wake.clone();
+        match Workspace::from_layout(&name, &tree, &dirs, &shell, sb, &rt, &wake) {
+            Ok(ws) => {
+                let panes = ws.leaf_ids().len();
+                self.workspaces.push(ws);
+                self.current = self.workspaces.len() - 1;
+                self.ws_mut().mark_seen();
+                self.status = format!("cloned workspace -> {name} ({panes} panes)");
+                let fid = self.ws().focused;
+                self.queue_fx(fid, FxKind::Fresh);
+                log::info!("cloned workspace -> {name} ({panes} panes)");
+            }
+            Err(e) => self.status = format!("clone failed: {e}"),
+        }
+    }
+
+    /// Smallest free `ws-N` name. Names stay unique (the inbox "move
+    /// workspace" and layout restore both address workspaces by name).
+    fn next_workspace_name(&self) -> String {
+        let mut n = 1usize;
+        while self.workspaces.iter().any(|w| w.name == format!("ws-{n}")) {
+            n += 1;
+        }
+        format!("ws-{n}")
     }
 
     /// Close current workspace; quits when it was the last one.
@@ -5647,6 +5731,43 @@ fn edit_invocation(editor: &str, path: &std::path::Path) -> String {
     } else {
         format!("{editor} '{shown}'")
     }
+}
+
+/// Map an ANSI `vt100::Color` to RGBA for the screenshot raster (indexed
+/// colors use the standard 16-color palette; RGB passes through).
+fn fg_rgba(color: vt100::Color) -> [u8; 4] {
+    const PALETTE: [[u8; 4]; 16] = [
+        [0, 0, 0, 255],
+        [128, 0, 0, 255],
+        [0, 128, 0, 255],
+        [128, 128, 0, 255],
+        [0, 0, 128, 255],
+        [128, 0, 128, 255],
+        [0, 128, 128, 255],
+        [192, 192, 192, 255],
+        [128, 128, 128, 255],
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [255, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 0, 255, 255],
+        [0, 255, 255, 255],
+        [255, 255, 255, 255],
+    ];
+    match color {
+        vt100::Color::Default => [0, 0, 0, 255],
+        vt100::Color::Idx(i) => PALETTE.get(i as usize).copied().unwrap_or([0, 0, 0, 255]),
+        vt100::Color::Rgb(r, g, b) => [r, g, b, 255],
+    }
+}
+
+/// Encode an RGBA raster as PNG bytes (empty on failure, logged).
+fn encode_png(img: &image::RgbaImage) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Err(e) = img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png) {
+        log::warn!("screenshot: PNG encode failed: {e}");
+    }
+    buf
 }
 
 /// Word character for text objects (alphanumeric or underscore).

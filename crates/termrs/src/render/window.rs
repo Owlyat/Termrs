@@ -61,6 +61,9 @@ pub struct TermrsWindow {
     terminal: Option<Term>,
     app: Option<App>,
     mods: Mods,
+    /// Whether the OS window currently holds keyboard focus. Keys are only
+    /// forwarded to panes while focused (see `WindowEvent::KeyboardInput`).
+    focused: bool,
     error: Option<String>,
     /// Boot, render one frame, then exit (used by `--selftest`).
     selftest: bool,
@@ -174,6 +177,7 @@ impl TermrsWindow {
             terminal: None,
             app: None,
             mods: Mods::empty(),
+            focused: true,
             error: None,
             selftest,
             rt,
@@ -541,6 +545,7 @@ impl TermrsWindow {
         // Cell pixels must reach the panes before `draw` resizes them, so
         // `CSI 16 t` replies and PTY pixel dimensions stay truthful.
         self.sync_cell_px();
+        self.sync_graphics();
         let (Some(terminal), Some(app)) = (self.terminal.as_mut(), self.app.as_mut()) else {
             return Ok(());
         };
@@ -784,6 +789,53 @@ impl TermrsWindow {
         }
     }
 
+    /// Collect kitty graphics from the visible panes and hand them to the
+    /// post-processor, converting each cell rectangle to physical pixels.
+    fn sync_graphics(&mut self) {
+        let metrics = self.cell_metrics();
+        let (cell_w, cell_h) = match metrics {
+            Some((_, cw, ch)) => (cw, ch),
+            None => {
+                // No metrics yet: clear so a stale image cannot linger.
+                if let Some(terminal) = self.terminal.as_mut() {
+                    terminal
+                        .backend_mut()
+                        .post_processor_mut()
+                        .set_graphics(Vec::new());
+                }
+                return;
+            }
+        };
+        let collected = match self.app.as_ref() {
+            Some(app) => app.graphics(),
+            None => Vec::new(),
+        };
+        let graphics: Vec<crate::image_gpu::Graphic> = collected
+            .into_iter()
+            .map(|g| {
+                let (x, y, w, h) = g.cells;
+                crate::image_gpu::Graphic {
+                    key: g.key,
+                    rgba: g.image,
+                    width: g.width,
+                    height: g.height,
+                    rect: (
+                        x as f32 * cell_w,
+                        y as f32 * cell_h,
+                        w as f32 * cell_w,
+                        h as f32 * cell_h,
+                    ),
+                }
+            })
+            .collect();
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal
+                .backend_mut()
+                .post_processor_mut()
+                .set_graphics(graphics);
+        }
+    }
+
     /// Cell size and grid dimensions from the backend.
     fn cell_metrics(&mut self) -> Option<(ratatui::layout::Rect, f32, f32)> {
         let terminal = self.terminal.as_mut()?;
@@ -975,6 +1027,12 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
                     w.request_redraw();
                 }
             }
+            WindowEvent::Focused(focused) => {
+                // Track focus so keystrokes aimed at another window never reach
+                // a pane. `Focused(false)` also arrives with a synthesized
+                // `ModifiersChanged(empty)`, clearing stuck modifiers.
+                self.focused = focused;
+            }
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = mods_from(m.state());
             }
@@ -983,7 +1041,14 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
                 // the translated event comes back as a user event. Releases are
                 // only observable by a child in `win32-input-mode`, but they
                 // must reach it for held keys (sliders) to work.
-                if matches!(event.state, ElementState::Pressed | ElementState::Released)
+                //
+                // Only a focused window feeds keys to a pane. Releases stay
+                // allowed while unfocused: the OS synthesizes a release for
+                // every key that was held when focus left, and forwarding those
+                // is what unsticks a held key in the child.
+                let allowed = self.focused || event.state == ElementState::Released;
+                if allowed
+                    && matches!(event.state, ElementState::Pressed | ElementState::Released)
                     && let Some(tx) = &self.raw_tx
                 {
                     // Debug aid: `--debug` reveals exactly what the platform

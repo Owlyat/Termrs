@@ -44,6 +44,8 @@ mod clipboard;
 mod pty;
 #[path = "term/ansi.rs"]
 mod ansi;
+#[path = "term/kitty.rs"]
+mod kitty;
 #[path = "term/scrollback.rs"]
 mod scrollback;
 #[path = "render/window.rs"]
