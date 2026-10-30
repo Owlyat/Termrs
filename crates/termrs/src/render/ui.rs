@@ -19,7 +19,7 @@ use tui_term::widget::PseudoTerminal;
 
 use crate::config::CursorShape;
 
-use crate::app::App;
+use crate::app::{App, HelpRow};
 use crate::config::FxKind;
 use crate::image_gpu::Dot;
 use crate::workspace::{Node, SplitDir};
@@ -220,13 +220,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     collect_braille(frame.buffer_mut(), area, area, &braille, theme.fg);
 }
 
-/// Big-text help card (tui-big-text banner + key reference).
-fn render_about(frame: &mut Frame, app: &App, area: Rect) {
+/// Scrollable help card: a colored tree of actions and their live key
+/// bindings, built from the config that was actually loaded.
+fn render_about(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(Clear, area);
-    let k = &app.config.keys;
+    let theme = app.theme_colors();
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" help (f1/esc to close) ")
+        .title(" help · ↑/↓/j/k scroll · f1/esc close ")
         .border_style(Style::default().fg(Color::Green));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -244,70 +245,79 @@ fn render_about(frame: &mut Frame, app: &App, area: Rect) {
         .lines(vec![Line::from("TERMRS")])
         .build();
     frame.render_widget(banner, rows[0]);
-    let hints = format!(
-        "panes     : {} split-h | {} split-v | {} close | {} zoom | {}/{} focus\n\
-         panes-dir : {}/{}/{}/{} focus left/right/up/down (wezterm ActivatePaneDirection)\n\
-         panes-rsz: {}/{}/{}/{} resize | palette > \"Focus pane 1..9\" (wezterm ActivatePaneByIndex)\n\
-         workspace : {} new | {}/{} prev/next | {} inbox menu\n\
-         view      : {} scrollback | {} image | {} this help | {} quit\n\
-         copy      : {} yank last command output | {} select mode\n\
-         mouse     : click focuses a pane | wheel scrolls scrollback\n\
-         mouse     : apps with tracking get events | ctrl+click opens URLs\n\
-         paste     : {} paste | {} palette (type to filter) | {} edit config in pane\n\
-          commands  : {} saved-command picker | {} save a command (comments + {{name}} placeholders)\n\
-          font      : palette > \"Change font...\" (installed fonts, writes [general] font)\n\
-         prompt    : Ctrl+V pastes a path | Tab accepts ghost completion\n\
-         select    : h/j/k/l move | v anchor | ; swap ends | y yank | esc\n\
-         select-f  : f<char> find forward | F<char> find backward\n\
-         select-m  : miw/maw word | mi(/ma( parens | mi\"/ma\" quotes\n\
-         select-g  : gh line-start | gl last char | gg top | ge bottom\n\
-         ai        : palette > \"Ask AI\" (set [ai] command in config)\n\
-         import    : palette/menu > \"Import commands from cheat.sh\" (tick, ctrl+e edit, enter add)\n\n\
-         kalk, lp and piper are run as normal commands inside a pane.\n\
-         Each action accepts several keys: quit = [\"ctrl+q\", \"alt+q\"].\n\
-          The inbox lists every workspace with live status: alive panes, last\n\
-          finished command, and a dot when background output is unread.\n\
-          In the inbox, J/K (or shift+up/down) reorder workspaces.\n\
-         [fx]: enabled = false kills all transitions; open/close/focus pick\n\
-         dissolve|fade|flash|none plus open_ms/close_ms/focus_ms.\n\
-         [window]: background_image backdrop, opacity = backdrop-layer alpha\n\
-         only (text stays fully opaque), decorations = false = borderless.\n\
-         Layout file: {}\n",
-        k.split_horizontal.join("/"),
-        k.split_vertical.join("/"),
-        k.close_pane.join("/"),
-        k.pane_zoom.join("/"),
-        k.focus_next.join("/"),
-        k.focus_prev.join("/"),
-        k.focus_left.join("/"),
-        k.focus_right.join("/"),
-        k.focus_up.join("/"),
-        k.focus_down.join("/"),
-        k.resize_left.join("/"),
-        k.resize_right.join("/"),
-        k.resize_up.join("/"),
-        k.resize_down.join("/"),
-        k.workspace_new.join("/"),
-        k.workspace_prev.join("/"),
-        k.workspace_next.join("/"),
-        k.workspace_menu.join("/"),
-        k.scroll_view.join("/"),
-        k.view_image.join("/"),
-        k.help.join("/"),
-        k.quit.join("/"),
-        k.yank_last.join("/"),
-        k.select_mode.join("/"),
-        k.paste.join("/"),
-        k.command_palette.join("/"),
-        k.edit_config.join("/"),
-        k.commands_picker.join("/"),
-        k.command_save.join("/"),
-        app.layout_path().display(),
-    );
+
+    let help = crate::app::help_rows(&app.config.keys);
+    let action_width = help
+        .iter()
+        .filter_map(|row| match row {
+            HelpRow::Entry { action, .. } => Some(action.chars().count()),
+            HelpRow::Section(_) => None,
+        })
+        .max()
+        .unwrap_or(0);
+
+    let tree_style = Style::default().fg(Color::DarkGray);
+    let section_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let number_style = Style::default().fg(Color::Yellow);
+    let action_style = Style::default().fg(Color::Rgb(theme.fg[0], theme.fg[1], theme.fg[2]));
+    let key_style = Style::default()
+        .fg(Color::Green)
+        .add_modifier(Modifier::BOLD);
+    let palette_style = Style::default().fg(Color::DarkGray);
+
+    let mut lines: Vec<Line> = Vec::with_capacity(help.len() + 1);
+    lines.push(Line::from(Span::styled(
+        "termrs",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let mut section_last = false;
+    let mut number = 0usize;
+    for (i, row) in help.iter().enumerate() {
+        match row {
+            HelpRow::Section(name) => {
+                section_last = !help[i + 1..]
+                    .iter()
+                    .any(|r| matches!(r, HelpRow::Section(_)));
+                let branch = if section_last { "└─ " } else { "├─ " };
+                lines.push(Line::from(vec![
+                    Span::styled(branch, tree_style),
+                    Span::styled(*name, section_style),
+                ]));
+            }
+            HelpRow::Entry { action, keys } => {
+                number += 1;
+                let last = help
+                    .get(i + 1)
+                    .is_none_or(|r| matches!(r, HelpRow::Section(_)));
+                let cont = if section_last { "   " } else { "│  " };
+                let branch = if last { "└─ " } else { "├─ " };
+                let pad = " ".repeat(action_width.saturating_sub(action.chars().count()) + 2);
+                let (label, style) = if keys.is_empty() {
+                    ("palette".to_string(), palette_style)
+                } else {
+                    (keys.clone(), key_style)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{cont}{branch}"), tree_style),
+                    Span::styled(format!("{number:>2}  "), number_style),
+                    Span::styled(*action, action_style),
+                    Span::styled(pad, action_style),
+                    Span::styled(label, style),
+                ]));
+            }
+        }
+    }
+
+    // Clamp to the scrollable range, then draw the slice that fits.
+    let view = rows[1].height as usize;
+    let max_scroll = lines.len().saturating_sub(view) as u16;
+    app.help_scroll = app.help_scroll.min(max_scroll);
     frame.render_widget(
-        Paragraph::new(hints)
-            .wrap(Wrap { trim: false })
-            .style(Style::default().fg(Color::White)),
+        Paragraph::new(lines).scroll((app.help_scroll, 0)),
         rows[1],
     );
 }

@@ -1629,6 +1629,93 @@
         );
     }
 
+    /// The help tree must show the key specs actually loaded from `[keys]`,
+    /// not hardcoded defaults.
+    #[test]
+    fn help_rows_use_loaded_keybindings() {
+        let keys = crate::config::Keys {
+            split_vertical: vec!["ctrl+alt+v".to_string()],
+            quit: vec!["ctrl+shift+q".to_string(), "alt+q".to_string()],
+            ..crate::config::Keys::default()
+        };
+        let rows = help_rows(&keys);
+        let find = |name: &str| {
+            rows.iter().find_map(|row| match row {
+                HelpRow::Entry { action, keys } if *action == name => Some(keys.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(find("Split vertically").as_deref(), Some("ctrl+alt+v"));
+        assert_eq!(find("Quit").as_deref(), Some("ctrl+shift+q / alt+q"));
+        assert!(
+            rows.iter().any(|r| matches!(r, HelpRow::Section("Panes"))),
+            "help tree must have category sections"
+        );
+    }
+
+    /// Navigation keys scroll the help overlay; Esc closes it.
+    #[test]
+    fn help_overlay_scrolls_with_keys() {
+        let _guard = crate::pty::lock_pty_tests();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (wake, _rx) = crossbeam_channel::unbounded::<()>();
+        let layout = unique_temp_path("help-scroll");
+        let mut app = App::new(
+            Config::default(),
+            Some(layout.clone()),
+            rt.handle(),
+            &wake,
+            None,
+            None,
+            false,
+        )
+        .expect("app boots");
+
+        app.run_command(Command::Help);
+        assert!(app.about);
+        assert_eq!(app.help_scroll, 0);
+
+        app.handle_key(key(Key::Down, Mods::empty()));
+        assert_eq!(app.help_scroll, 1, "down scrolls one line");
+        app.handle_key(key(Key::PageDown, Mods::empty()));
+        assert_eq!(app.help_scroll, 13, "page down scrolls twelve more");
+        app.handle_key(key(Key::Home, Mods::empty()));
+        assert_eq!(app.help_scroll, 0, "home returns to the top");
+        app.handle_key(key(Key::End, Mods::empty()));
+        assert_eq!(
+            app.help_scroll,
+            help_rows(&app.config.keys).len() as u16,
+            "end jumps to the last row"
+        );
+        app.handle_key(key(Key::Esc, Mods::empty()));
+        assert!(!app.about, "esc closes the help overlay");
+
+        for w in &mut app.workspaces {
+            w.kill_all();
+        }
+        let _ = std::fs::remove_file(&layout);
+        rt.shutdown_background();
+    }
+
+    /// The palette must offer the MCP commands, including the action that
+    /// stops the server on the focused pane.
+    #[test]
+    fn palette_offers_mcp_commands() {
+        let p = Palette::new();
+        let labels: Vec<&str> = p.results.iter().map(|i| i.label).collect();
+        assert!(
+            labels.iter().any(|l| l.contains("Open MCP")),
+            "palette missing Open MCP: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("Stop MCP")),
+            "palette missing Stop MCP: {labels:?}"
+        );
+    }
+
     /// Typing fuzzy-filters the palette; the query is editable.
     #[test]
     fn palette_fuzzy_filters_by_typing() {
@@ -2934,6 +3021,23 @@
             app.workspaces[0].pane(focused).is_none() || current == 0,
             "first workspace must not own the MCP pane"
         );
+
+        // Stopping targets the focused pane and clears its status.
+        app.run_command(Command::StopMcp);
+        assert!(
+            !app.mcp_servers.contains_key(&focused),
+            "stop must remove the pane's server"
+        );
+        assert!(
+            app.find_pane(focused)
+                .expect("pane resolves")
+                .mcp_status
+                .is_none(),
+            "stop must clear the pane's MCP status"
+        );
+        // Stopping again is a harmless no-op.
+        app.run_command(Command::StopMcp);
+        assert!(!app.mcp_servers.contains_key(&focused));
 
         for w in &mut app.workspaces {
             w.kill_all();

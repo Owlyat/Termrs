@@ -66,6 +66,8 @@ pub enum McpQueryKind {
     Interrupt,
     Screen,
     ScreenAnsi,
+    /// Plain text of the shell's most recent command output.
+    LastOutput,
     Screenshot,
     Info,
 }
@@ -74,6 +76,8 @@ pub enum McpQueryKind {
 pub enum McpReply {
     Ok,
     Text(String),
+    /// Last command output plus the pane's prompt-marker count.
+    Output { text: String, prompts: usize },
     Png(Vec<u8>),
     Err(String),
 }
@@ -196,12 +200,12 @@ pub fn start_pane_mcp(
             },
             instructions: Some(
                 "This server controls ONE terminal pane of the termrs app. Use \
-                 termrs_run_command to execute shell commands and read their output, \
-                 termrs_press_key, termrs_mouse_click and termrs_mouse_drag to drive \
-                 interactive programs, termrs_get_screen to inspect the current terminal, \
-                 termrs_wait_screen to hang until the screen changes, and \
-                 termrs_screenshot for an image of the pane. There is deliberately no \
-                 tool to close the app."
+                 termrs_run_command to execute shell commands and read their output \
+                 (set `wait` to true to wait for the command's output to change and \
+                 return just that output), termrs_press_key, termrs_mouse_click and \
+                 termrs_mouse_drag to drive interactive programs, termrs_get_screen to \
+                 inspect the current terminal, and termrs_screenshot for an image of \
+                 the pane. There is deliberately no tool to close the app."
                     .into(),
             ),
             meta: None,
@@ -322,7 +326,6 @@ impl ServerHandler for PaneMcpHandler {
                     _ => Err(CallToolError::from_message("pane returned no info")),
                 }
             }
-            PaneTools::WaitScreenTool(t) => wait_screen(&self.shared, t).await,
         }
     }
 }
@@ -380,15 +383,67 @@ async fn run_command(
     shared: &McpShared,
     tool: RunCommandTool,
 ) -> Result<CallToolResult, CallToolError> {
+    let wait = tool.wait.unwrap_or(false);
+    // When waiting, snapshot the last command's output and prompt count so the
+    // new command can be detected as finished.
+    let before = if wait {
+        Some(command_output(shared).await?)
+    } else {
+        None
+    };
     if let McpReply::Err(e) = ask(shared, McpQueryKind::Run(tool.command)).await? {
         return Err(CallToolError::from_message(e));
     }
-    // Give the shell a moment to produce output, then return what is on screen.
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let ansi = wants_ansi(tool.format.as_deref());
-    match screen_text(shared, ansi).await {
-        Ok(text) => Ok(CallToolResult::text_content(vec![TextContent::from(text)])),
-        Err(e) => Err(e),
+    match before {
+        Some((before_text, before_prompts)) => {
+            let timeout =
+                Duration::from_millis(tool.timeout_ms.unwrap_or(15_000).clamp(100, 120_000));
+            let interval = Duration::from_millis(tool.interval_ms.unwrap_or(250).clamp(50, 5_000));
+            let start = std::time::Instant::now();
+            loop {
+                if start.elapsed() >= timeout {
+                    return Err(CallToolError::from_message(format!(
+                        "timed out after {}ms, no new output",
+                        timeout.as_millis()
+                    )));
+                }
+                tokio::time::sleep(interval).await;
+                let (text, prompts) = match command_output(shared).await {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                };
+                // With shell integration, a new prompt marker means the command
+                // has finished. Without it, fall back to output changing.
+                let finished = if before_prompts > 0 || prompts > 0 {
+                    prompts > before_prompts
+                } else {
+                    text != before_text
+                };
+                if finished {
+                    return Ok(CallToolResult::text_content(vec![TextContent::from(text)]));
+                }
+            }
+        }
+        None => {
+            // No waiting: give the shell a moment to produce output, then return
+            // what is on screen.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let ansi = wants_ansi(tool.format.as_deref());
+            match screen_text(shared, ansi).await {
+                Ok(text) => Ok(CallToolResult::text_content(vec![TextContent::from(text)])),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// Read the shell's most recent command output (prompt and echo stripped) and
+/// its prompt-marker count.
+async fn command_output(shared: &McpShared) -> Result<(String, usize), CallToolError> {
+    match ask(shared, McpQueryKind::LastOutput).await? {
+        McpReply::Output { text, prompts } => Ok((text, prompts)),
+        McpReply::Err(e) => Err(CallToolError::from_message(e)),
+        _ => Err(CallToolError::from_message("pane returned no output")),
     }
 }
 
@@ -412,38 +467,6 @@ async fn press_key(
         &ok,
     )
     .await
-}
-
-/// Capture the screen, then hang until it differs (or timeout).
-/// Polls on the MCP task so the UI thread stays responsive.
-async fn wait_screen(
-    shared: &McpShared,
-    tool: WaitScreenTool,
-) -> Result<CallToolResult, CallToolError> {
-    let timeout = Duration::from_millis(tool.timeout_ms.unwrap_or(15_000).clamp(100, 120_000));
-    let interval = Duration::from_millis(tool.interval_ms.unwrap_or(250).clamp(50, 5_000));
-    let ansi = wants_ansi(tool.format.as_deref());
-    let before = match screen_text(shared, ansi).await {
-        Ok(text) => text,
-        Err(e) => return Err(e),
-    };
-    let start = std::time::Instant::now();
-    loop {
-        if start.elapsed() >= timeout {
-            return Err(CallToolError::from_message(format!(
-                "timed out after {}ms, screen unchanged",
-                timeout.as_millis()
-            )));
-        }
-        tokio::time::sleep(interval).await;
-        match screen_text(shared, ansi).await {
-            Ok(now) if now != before => {
-                return Ok(CallToolResult::text_content(vec![TextContent::from(now)]));
-            }
-            Ok(_) => {}
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 /// Parse a tool's `button` argument (defaults to left).
@@ -512,9 +535,11 @@ async fn mouse_drag(
 #[mcp_tool(
     name = "termrs_run_command",
     title = "Run a shell command in the pane",
-    description = "Type a command into this pane's shell and press Enter, then return \
-                   the terminal contents after a short delay. Set `format` to \"ansi\" \
-                   for ANSI SGR color escapes, otherwise plain text.",
+    description = "Type a command into this pane's shell and press Enter. By default it \
+                   returns the terminal contents after a short delay; set `format` to \
+                   \"ansi\" for ANSI SGR color escapes, otherwise plain text. Set `wait` to \
+                   true to wait until the command's captured output changes and return just \
+                   that output (plain text) instead, giving up after `timeout_ms`.",
     destructive_hint = true,
     open_world_hint = true
 )]
@@ -523,8 +548,18 @@ pub struct RunCommandTool {
     /// The full command line to run (without a trailing newline).
     pub command: String,
     /// `"ansi"` for SGR-colored output, anything else (or omitted) for plain text.
+    /// Ignored when `wait` is true.
     #[serde(default)]
     pub format: Option<String>,
+    /// Wait for the command's output to change, then return it (default false).
+    #[serde(default)]
+    pub wait: Option<bool>,
+    /// Max milliseconds to wait when `wait` is true (100-120000, default 15000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Poll interval in milliseconds when `wait` is true (50-5000, default 250).
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
 }
 
 #[mcp_tool(
@@ -642,28 +677,6 @@ pub struct ScreenshotTool {}
 #[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema, Default)]
 pub struct PaneInfoTool {}
 
-#[mcp_tool(
-    name = "termrs_wait_screen",
-    title = "Wait for the screen to change",
-    description = "Capture the current screen text, then hang until it differs and return \
-                   the new text. Times out with an error if nothing changes in `timeout_ms` \
-                   (default 15000, max 120000). Polls every `interval_ms` (default 250). \
-                   Set `format` to \"ansi\" for ANSI SGR color escapes.",
-    read_only_hint = true
-)]
-#[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
-pub struct WaitScreenTool {
-    /// Max milliseconds to wait (100-120000, default 15000).
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
-    /// Poll interval in milliseconds (50-5000, default 250).
-    #[serde(default)]
-    pub interval_ms: Option<u64>,
-    /// `"ansi"` for SGR-colored output, anything else (or omitted) for plain text.
-    #[serde(default)]
-    pub format: Option<String>,
-}
-
 // The generated enum mirrors the tool structs, so every variant shares the
 // `Tool` suffix; that is intentional here (allowed at module level).
 tool_box!(
@@ -676,8 +689,7 @@ tool_box!(
         InterruptTool,
         GetScreenTool,
         ScreenshotTool,
-        PaneInfoTool,
-        WaitScreenTool
+        PaneInfoTool
     ]
 );
 

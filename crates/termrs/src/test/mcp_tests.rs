@@ -39,6 +39,10 @@
                             McpQueryKind::ScreenAnsi => {
                                 McpReply::Text("SCREEN-\x1b[31mRED\x1b[0m".into())
                             }
+                            McpQueryKind::LastOutput => McpReply::Output {
+                                text: "COMMAND-OUTPUT".into(),
+                                prompts: 1,
+                            },
                             McpQueryKind::Screenshot => {
                                 McpReply::Png(vec![0x89, 0x50, 0x4E, 0x47])
                             }
@@ -141,7 +145,6 @@
             "termrs_get_screen",
             "termrs_screenshot",
             "termrs_pane_info",
-            "termrs_wait_screen",
         ] {
             assert!(list_body.contains(tool), "tools/list missing {tool}: {list_body}");
         }
@@ -199,10 +202,86 @@
         drop(server);
     }
 
-    /// `termrs_wait_screen` times out with an error when the screen never
-    /// changes (mock always returns the same text).
+    /// `termrs_run_command` with `wait` returns the command's captured output
+    /// as soon as it differs from the output before the command ran.
     #[test]
-    fn wait_screen_times_out_when_unchanged() {
+    fn run_command_wait_returns_output_on_change() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let server = start_pane_mcp(rt.handle(), tx, 7, 0).expect("server starts");
+        let url = format!("http://127.0.0.1:{}/mcp", server.port);
+
+        // First output query is the pre-run snapshot; later ones see the change.
+        let responder = std::thread::spawn(move || {
+            let mut n = 0;
+            while let Ok(q) = rx.recv_timeout(Duration::from_millis(5000)) {
+                let reply = match q.kind {
+                    McpQueryKind::LastOutput => {
+                        n += 1;
+                        if n == 1 {
+                            McpReply::Output {
+                                text: "BEFORE".into(),
+                                prompts: 1,
+                            }
+                        } else {
+                            McpReply::Output {
+                                text: "AFTER".into(),
+                                prompts: 2,
+                            }
+                        }
+                    }
+                    McpQueryKind::Run(_) => McpReply::Ok,
+                    _ => McpReply::Ok,
+                };
+                let _ = q.reply.send(reply);
+            }
+        });
+
+        let init = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "termrs-test", "version": "0.0" }
+            }
+        })
+        .to_string();
+        let (_, session) = post_rpc(&url, &init, None);
+        let session = session.expect("initialize returned a session id");
+        let ready = serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        })
+        .to_string();
+        let _ = post_rpc(&url, &ready, Some(&session));
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "termrs_run_command",
+                "arguments": {
+                    "command": "echo hi",
+                    "wait": true,
+                    "timeout_ms": 5000,
+                    "interval_ms": 50
+                }
+            }
+        })
+        .to_string();
+        let (resp, _) = post_rpc(&url, &body, Some(&session));
+        assert!(resp.contains("AFTER"), "run_command wait change: {resp}");
+
+        drop(server);
+        let _ = responder.join();
+    }
+
+    /// `termrs_run_command` with `wait` times out with an error when the output
+    /// never changes (mock always returns the same text).
+    #[test]
+    fn run_command_wait_times_out_when_unchanged() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -235,83 +314,25 @@
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {
-                "name": "termrs_wait_screen",
-                "arguments": { "timeout_ms": 300, "interval_ms": 50 }
+                "name": "termrs_run_command",
+                "arguments": {
+                    "command": "echo hi",
+                    "wait": true,
+                    "timeout_ms": 300,
+                    "interval_ms": 50
+                }
             }
         })
         .to_string();
         let (resp, _) = post_rpc(&url, &body, Some(&session));
         assert!(
-            resp.contains("timed out") && resp.contains("screen unchanged"),
-            "wait_screen timeout: {resp}"
+            resp.contains("timed out") && resp.contains("no new output"),
+            "run_command wait timeout: {resp}"
         );
 
         stop.store(true, Ordering::Relaxed);
         let _ = responder.join();
         drop(server);
-    }
-
-    /// `termrs_wait_screen` returns the new text as soon as the screen differs.
-    #[test]
-    fn wait_screen_returns_on_change() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let server = start_pane_mcp(rt.handle(), tx, 7, 0).expect("server starts");
-        let url = format!("http://127.0.0.1:{}/mcp", server.port);
-
-        // Responder: first two screens identical, third differs.
-        let responder = std::thread::spawn(move || {
-            let mut n = 0;
-            while let Ok(q) = rx.recv_timeout(Duration::from_millis(5000)) {
-                let reply = match q.kind {
-                    McpQueryKind::Screen | McpQueryKind::ScreenAnsi => {
-                        n += 1;
-                        if n < 3 {
-                            McpReply::Text("BEFORE".into())
-                        } else {
-                            McpReply::Text("AFTER".into())
-                        }
-                    }
-                    _ => McpReply::Ok,
-                };
-                let _ = q.reply.send(reply);
-            }
-        });
-
-        let init = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": { "name": "termrs-test", "version": "0.0" }
-            }
-        })
-        .to_string();
-        let (_, session) = post_rpc(&url, &init, None);
-        let session = session.expect("initialize returned a session id");
-        let ready = serde_json::json!({
-            "jsonrpc": "2.0", "method": "notifications/initialized"
-        })
-        .to_string();
-        let _ = post_rpc(&url, &ready, Some(&session));
-
-        let body = serde_json::json!({
-            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {
-                "name": "termrs_wait_screen",
-                "arguments": { "timeout_ms": 5000, "interval_ms": 50 }
-            }
-        })
-        .to_string();
-        let (resp, _) = post_rpc(&url, &body, Some(&session));
-        assert!(resp.contains("AFTER"), "wait_screen change: {resp}");
-
-        drop(server);
-        let _ = responder.join();
     }
 
     #[test]

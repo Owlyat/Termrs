@@ -164,6 +164,7 @@ pub enum Command {
     OpenMcpSplitH,
     OpenMcpSplitV,
     OpenMcpHere,
+    StopMcp,
     ShareTerminal,
     StopSharing,
     ZoomPane,
@@ -216,6 +217,7 @@ impl Command {
         (Command::OpenMcpSplitH, "Open MCP server splith"),
         (Command::OpenMcpSplitV, "Open MCP server splitv"),
         (Command::OpenMcpHere, "Open MCP server in current pane"),
+        (Command::StopMcp, "Stop MCP server in current pane"),
         (Command::ShareTerminal, "Share terminal (iroh link)"),
         (Command::StopSharing, "Stop sharing this terminal"),
         (Command::ZoomPane, "Zoom pane (maximize)"),
@@ -266,6 +268,99 @@ impl Command {
         (Command::Help, "Help"),
         (Command::Quit, "Quit"),
     ];
+}
+
+/// One line of the help overlay: either a category branch or a numbered
+/// action with the keys currently bound to it.
+pub enum HelpRow {
+    Section(&'static str),
+    Entry {
+        action: &'static str,
+        /// Joined key specs; empty for actions reachable only from the palette.
+        keys: String,
+    },
+}
+
+fn help_section(rows: &mut Vec<HelpRow>, name: &'static str) {
+    rows.push(HelpRow::Section(name));
+}
+
+fn help_entry(rows: &mut Vec<HelpRow>, action: &'static str, keys: &[String]) {
+    rows.push(HelpRow::Entry {
+        action,
+        keys: keys.join(" / "),
+    });
+}
+
+/// Build the help tree from the live `[keys]` table, so every shortcut shown
+/// is the one actually loaded from the config.
+pub fn help_rows(k: &crate::config::Keys) -> Vec<HelpRow> {
+    let mut rows = Vec::new();
+
+    help_section(&mut rows, "Panes");
+    help_entry(&mut rows, "Split horizontally", &k.split_horizontal);
+    help_entry(&mut rows, "Split vertically", &k.split_vertical);
+    help_entry(&mut rows, "Close pane", &k.close_pane);
+    help_entry(&mut rows, "Zoom pane (maximize)", &k.pane_zoom);
+
+    help_section(&mut rows, "Focus");
+    help_entry(&mut rows, "Next pane", &k.focus_next);
+    help_entry(&mut rows, "Previous pane", &k.focus_prev);
+    help_entry(&mut rows, "Pane left", &k.focus_left);
+    help_entry(&mut rows, "Pane right", &k.focus_right);
+    help_entry(&mut rows, "Pane up", &k.focus_up);
+    help_entry(&mut rows, "Pane down", &k.focus_down);
+
+    help_section(&mut rows, "Resize");
+    help_entry(&mut rows, "Grow left", &k.resize_left);
+    help_entry(&mut rows, "Grow right", &k.resize_right);
+    help_entry(&mut rows, "Grow up", &k.resize_up);
+    help_entry(&mut rows, "Grow down", &k.resize_down);
+
+    help_section(&mut rows, "Workspaces");
+    help_entry(&mut rows, "New workspace", &k.workspace_new);
+    help_entry(&mut rows, "Previous workspace", &k.workspace_prev);
+    help_entry(&mut rows, "Next workspace", &k.workspace_next);
+    help_entry(&mut rows, "Inbox menu", &k.workspace_menu);
+
+    help_section(&mut rows, "View");
+    help_entry(&mut rows, "Zoom in", &k.zoom_in);
+    help_entry(&mut rows, "Zoom out", &k.zoom_out);
+    help_entry(&mut rows, "Zoom reset", &k.zoom_reset);
+    help_entry(&mut rows, "Scrollback", &k.scroll_view);
+    help_entry(&mut rows, "Image", &k.view_image);
+    help_entry(&mut rows, "This help", &k.help);
+    help_entry(&mut rows, "Quit", &k.quit);
+
+    help_section(&mut rows, "Edit and copy");
+    help_entry(&mut rows, "Yank last output", &k.yank_last);
+    help_entry(&mut rows, "Select mode", &k.select_mode);
+    help_entry(&mut rows, "Paste", &k.paste);
+    help_entry(&mut rows, "Command palette", &k.command_palette);
+    help_entry(&mut rows, "Saved commands", &k.commands_picker);
+    help_entry(&mut rows, "Save command", &k.command_save);
+    help_entry(&mut rows, "Edit config", &k.edit_config);
+
+    help_section(&mut rows, "Palette only");
+    for action in [
+        "Focus pane 1..9",
+        "Clone / close / rename workspace",
+        "Rename pane",
+        "Save layout",
+        "Reload config",
+        "Change font",
+        "Ask AI for a command",
+        "Import commands from cheat.sh",
+        "Open / stop MCP server",
+        "Share / stop sharing terminal",
+    ] {
+        rows.push(HelpRow::Entry {
+            action,
+            keys: String::new(),
+        });
+    }
+
+    rows
 }
 
 /// Visual selection inside the focused pane, in padded grid coordinates.
@@ -1649,6 +1744,8 @@ pub struct App {
     last_mouse_cell: Option<(usize, u16, u16, bool)>,
     /// Big-text help overlay.
     pub about: bool,
+    /// First visible help line (clamped to the content in the renderer).
+    pub help_scroll: u16,
     pub status: String,
     pub should_quit: bool,
     /// Spinner state for the status-bar throbber.
@@ -1783,6 +1880,7 @@ impl App {
             image_rect: None,
             last_mouse_cell: None,
             about: false,
+            help_scroll: 0,
             status: String::new(),
             should_quit: false,
             throbber: ThrobberState::default(),
@@ -1816,11 +1914,6 @@ impl App {
             app.layout_path.display()
         );
         Ok(app)
-    }
-
-    /// Path the layout is saved to (for the status line).
-    pub fn layout_path(&self) -> &std::path::Path {
-        &self.layout_path
     }
 
     /// Advance spinner clock; returns time since last frame for tachyonfx.
@@ -2430,6 +2523,22 @@ impl App {
         }
     }
 
+    /// Stop the MCP server attached to the focused pane. Does nothing when
+    /// that pane has no server.
+    fn stop_mcp(&mut self) {
+        let pane_id = self.ws().focused;
+        let Some(mut server) = self.mcp_servers.remove(&pane_id) else {
+            return;
+        };
+        let port = server.port;
+        server.stop();
+        if let Some(p) = self.find_pane_mut(pane_id) {
+            p.mcp_status = None;
+        }
+        self.status = format!("MCP server for pane {pane_id} stopped");
+        log::info!("MCP server for pane {pane_id} stopped (port {port})");
+    }
+
     /// Answer pending MCP tool calls, then stop servers whose pane is gone.
     fn poll_mcp(&mut self) -> bool {
         let queries: Vec<crate::mcp::McpQuery> = match &self.mcp_query_rx {
@@ -2498,6 +2607,13 @@ impl App {
             },
             K::ScreenAnsi => match self.find_pane(pane_id) {
                 Some(p) => R::Text(p.screen_text(ScreenFormat::Ansi)),
+                None => R::Err(format!("pane {pane_id} is gone")),
+            },
+            K::LastOutput => match self.find_pane(pane_id) {
+                Some(p) => R::Output {
+                    text: p.last_output(),
+                    prompts: p.prompt_count(),
+                },
                 None => R::Err(format!("pane {pane_id} is gone")),
             },
             K::Screenshot => {
@@ -3121,10 +3237,18 @@ impl App {
         // Help overlay is non-modal: its key toggles, Esc dismisses.
         if keys::matches_any(&ev, &self.config.keys.help) {
             self.about = !self.about;
+            if self.about {
+                self.help_scroll = 0;
+            }
             return true;
         }
         if self.about && matches!(ev.key, Key::Esc) {
             self.about = false;
+            return true;
+        }
+        // While help is open, navigation keys scroll it instead of reaching
+        // the shell (plain keys still type through: the overlay is non-modal).
+        if self.about && self.scroll_help_key(&ev) {
             return true;
         }
         // Table-driven bindings (order = priority).
@@ -3196,6 +3320,30 @@ impl App {
         } else {
             Mode::Normal
         }
+    }
+
+    /// Scroll the help overlay for one key press; returns whether the key was
+    /// consumed. Plain `j`/`k` scroll too, so typing still works while the
+    /// non-modal overlay is open.
+    fn scroll_help_key(&mut self, ev: &KeyPress) -> bool {
+        const LINE: u16 = 1;
+        const PAGE: u16 = 12;
+        let plain = ev.mods.is_empty();
+        match ev.key {
+            Key::Up => self.help_scroll = self.help_scroll.saturating_sub(LINE),
+            Key::Down => self.help_scroll = self.help_scroll.saturating_add(LINE),
+            Key::PageUp => self.help_scroll = self.help_scroll.saturating_sub(PAGE),
+            Key::PageDown => self.help_scroll = self.help_scroll.saturating_add(PAGE),
+            Key::Home => self.help_scroll = 0,
+            Key::End => self.help_scroll = u16::MAX,
+            Key::Char('k') if plain => self.help_scroll = self.help_scroll.saturating_sub(LINE),
+            Key::Char('j') if plain => self.help_scroll = self.help_scroll.saturating_add(LINE),
+            _ => return false,
+        }
+        // Coarse clamp; the renderer clamps to the visible viewport exactly.
+        let max = help_rows(&self.config.keys).len() as u16;
+        self.help_scroll = self.help_scroll.min(max);
+        true
     }
 
     /// Binding table: config key specs -> command, in priority order.
@@ -4709,6 +4857,7 @@ impl App {
             Command::OpenMcpSplitH => self.open_mcp_pane(Some(SplitDir::Horizontal)),
             Command::OpenMcpSplitV => self.open_mcp_pane(Some(SplitDir::Vertical)),
             Command::OpenMcpHere => self.open_mcp_pane(None),
+            Command::StopMcp => self.stop_mcp(),
             Command::ShareTerminal => self.share_focused(),
             Command::StopSharing => self.stop_sharing(self.ws().focused),
             Command::ZoomPane => self.zoom_pane(),
@@ -4761,7 +4910,12 @@ impl App {
             Command::ImportCheat => {
                 self.prompt = Some(Prompt::open(PromptKind::CheatSheet));
             }
-            Command::Help => self.about = !self.about,
+            Command::Help => {
+                self.about = !self.about;
+                if self.about {
+                    self.help_scroll = 0;
+                }
+            }
             Command::Quit => self.should_quit = true,
             Command::RenamePane => {
                 self.prompt = Some(Prompt::open(PromptKind::RenamePane));
@@ -5170,6 +5324,18 @@ impl App {
     /// else the focused pane's scrollback exactly as before. Returns whether
     /// the wheel was forwarded (false = scrolled back instead).
     pub fn mouse_wheel(&mut self, col: u16, row: u16, lines: i32, mods: Mods) -> bool {
+        // The help overlay owns the wheel while it is open.
+        if self.about && lines != 0 {
+            let delta = lines.unsigned_abs() as u16;
+            self.help_scroll = if lines > 0 {
+                self.help_scroll.saturating_sub(delta)
+            } else {
+                self.help_scroll.saturating_add(delta)
+            };
+            let max = help_rows(&self.config.keys).len() as u16;
+            self.help_scroll = self.help_scroll.min(max);
+            return false;
+        }
         if lines != 0
             && self.config.mouse.enabled
             && self.mode() == Mode::Normal

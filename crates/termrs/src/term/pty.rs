@@ -653,6 +653,7 @@ impl Pane {
     pub fn set_cell_px(&mut self, width: u32, height: u32) {
         if width > 0 && height > 0 {
             self.cell_px = Some((width, height));
+            self.kitty.set_cell_px(width, height);
         }
     }
 
@@ -934,6 +935,13 @@ impl Pane {
     /// Monotonic identifier of the last cwd update (see [`Pane::request_cwd`]).
     pub fn cwd_seq(&self) -> u64 {
         self.cwd_seq
+    }
+
+    /// Number of OSC 133 prompt markers seen so far. Increments each time the
+    /// shell prints a ready prompt, so an increase after sending a command
+    /// means that command has finished.
+    pub fn prompt_count(&self) -> usize {
+        self.markers.len()
     }
 
     /// Working directory last reported by the shell.
