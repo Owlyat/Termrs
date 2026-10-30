@@ -12,6 +12,12 @@
         format!("\x1b_Gi={id},a=T,f=32,U={u},s=1,v=1{m};{PIXEL}\x1b\\").into_bytes()
     }
 
+    fn transmit_rgba(id: u32, width: u32, height: u32) -> Vec<u8> {
+        let raw = vec![0u8; width as usize * height as usize * 4];
+        let data = base64::engine::general_purpose::STANDARD.encode(raw);
+        format!("\x1b_Gi={id},a=T,f=32,U=1,s={width},v={height};{data}\x1b\\").into_bytes()
+    }
+
     /// Feed bytes through a throwaway parser (most tests only care about the
     /// store's state).
     fn feed(store: &mut KittyStore, bytes: &[u8]) {
@@ -93,6 +99,90 @@
         assert_eq!(gs[0].cells, (0, 0, 2, 1));
     }
 
+    /// Text drawn over part of the placeholder grid (e.g. a modal popup) must
+    /// split the image into runs instead of one bounding box that covers it.
+    #[test]
+    fn placeholder_holes_split_into_runs() {
+        let mut store = KittyStore::new();
+        feed(&mut store, &transmit(9, true, None));
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        let bytes = format!("\x1b[38;2;0;0;9m{PLACEHOLDER} {PLACEHOLDER}");
+        parser.process(bytes.as_bytes());
+
+        let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+        assert_eq!(gs.len(), 2, "hole should split the image into two runs");
+        assert_eq!(gs[0].cells, (0, 0, 1, 1));
+        assert_eq!(gs[1].cells, (2, 0, 1, 1));
+        assert_eq!(gs[0].key, gs[1].key);
+        assert_eq!((gs[0].placement, gs[1].placement), (0, 1));
+        assert!(gs[0].uv[0].abs() < f32::EPSILON);
+        assert!((gs[0].uv[2] - 1.0 / 3.0).abs() < 1e-6);
+        assert!((gs[1].uv[0] - 2.0 / 3.0).abs() < 1e-6);
+        assert!((gs[1].uv[2] - 1.0).abs() < f32::EPSILON);
+    }
+
+    /// Identical runs on consecutive rows collapse into one taller rectangle.
+    #[test]
+    fn placeholder_rows_merge_vertically() {
+        let mut store = KittyStore::new();
+        feed(&mut store, &transmit(9, true, None));
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        let bytes = format!(
+            "\x1b[38;2;0;0;9m{PLACEHOLDER}{PLACEHOLDER}\x1b[2;1H{PLACEHOLDER}{PLACEHOLDER}"
+        );
+        parser.process(bytes.as_bytes());
+
+        let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+        assert_eq!(gs.len(), 1);
+        assert_eq!(gs[0].cells, (0, 0, 2, 2));
+        assert_eq!(gs[0].uv, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    /// A popup covering the bottom of the placeholder grid must not make the
+    /// remaining row sample the whole image.
+    #[test]
+    fn placeholder_uv_uses_full_image_when_bottom_is_occluded() {
+        let mut store = KittyStore::new();
+        store.set_cell_px(8, 16);
+        feed(&mut store, &transmit_rgba(9, 24, 32));
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        // Let the store learn the full 3x2 grid first.
+        let bytes = format!(
+            "\x1b[38;2;0;0;9m{PLACEHOLDER}{PLACEHOLDER}{PLACEHOLDER}\x1b[2;1H{PLACEHOLDER}{PLACEHOLDER}{PLACEHOLDER}"
+        );
+        parser.process(bytes.as_bytes());
+        let full = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].cells, (0, 0, 3, 2));
+        assert_eq!(full[0].uv, [0.0, 0.0, 1.0, 1.0]);
+
+        // A popup overwrites the bottom row.
+        parser.process(b"\x1b[2;1H   ");
+        let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+        assert_eq!(gs.len(), 1);
+        assert_eq!(gs[0].cells, (0, 0, 3, 1));
+        assert_eq!(gs[0].uv, [0.0, 0.0, 1.0, 0.5]);
+    }
+
+    /// A high-resolution image placed in a smaller cell grid must not be
+    /// cropped by deriving the grid from its pixel dimensions.
+    #[test]
+    fn placeholder_uv_keeps_full_grid_for_high_res_image() {
+        let mut store = KittyStore::new();
+        store.set_cell_px(8, 16);
+        feed(&mut store, &transmit_rgba(9, 80, 64));
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        let bytes = format!(
+            "\x1b[38;2;0;0;9m{PLACEHOLDER}{PLACEHOLDER}{PLACEHOLDER}\x1b[2;1H{PLACEHOLDER}{PLACEHOLDER}{PLACEHOLDER}"
+        );
+        parser.process(bytes.as_bytes());
+
+        let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+        assert_eq!(gs.len(), 1);
+        assert_eq!(gs[0].cells, (0, 0, 3, 2));
+        assert_eq!(gs[0].uv, [0.0, 0.0, 1.0, 1.0]);
+    }
+
     #[test]
     fn chunked_transmission_reassembles() {
         let mut store = KittyStore::new();
@@ -157,6 +247,42 @@
         // 2px / 8px cell -> 1 cell; 2px / 16px cell -> 1 cell.
         assert_eq!((gs[0].cells.2, gs[0].cells.3), (1, 1));
         assert_eq!((gs[0].width, gs[0].height), (2, 2));
+    }
+
+    /// iTerm2 images are attached to their cells, like WezTerm: any later write
+    /// or erase over those cells removes the image (yazi never sends a delete).
+    #[test]
+    fn iterm2_image_is_dropped_when_its_cells_are_overwritten() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(6, 20, 0);
+        parser.process(b"\x1b[3;4H");
+
+        let png = tiny_png();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let seq = format!("\x1b]1337;File=inline=1;size={};width=2px;height=2px:{b64}\x07", png.len());
+        store.feed(seq.as_bytes(), &mut parser);
+        assert_eq!(
+            store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16)).len(),
+            1
+        );
+
+        // What yazi does when the next entry has a text preview.
+        store.feed(b"\x1b[3;4Hhello", &mut parser);
+        assert!(store
+            .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+            .is_empty());
+
+        // And what it does for an empty preview: erase the cells.
+        parser.process(b"\x1b[3;4H");
+        store.feed(seq.as_bytes(), &mut parser);
+        assert_eq!(
+            store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16)).len(),
+            1
+        );
+        store.feed(b"\x1b[3;4H\x1b[1X", &mut parser);
+        assert!(store
+            .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+            .is_empty());
     }
 
     /// Leaving the alternate screen discards its placements: yazi exits without

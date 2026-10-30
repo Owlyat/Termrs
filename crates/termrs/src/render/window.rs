@@ -816,6 +816,7 @@ impl TermrsWindow {
                 let (x, y, w, h) = g.cells;
                 crate::image_gpu::Graphic {
                     key: g.key,
+                    placement: g.placement,
                     rgba: g.image,
                     width: g.width,
                     height: g.height,
@@ -825,6 +826,7 @@ impl TermrsWindow {
                         w as f32 * cell_w,
                         h as f32 * cell_h,
                     ),
+                    uv: g.uv,
                 }
             })
             .collect();

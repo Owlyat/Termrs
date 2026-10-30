@@ -25,6 +25,7 @@
 //! reads are buffered, and any reply a program waits for (the kitty capability
 //! query) is returned for the caller to write back.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -68,20 +69,36 @@ struct Placement {
     /// Drawn on the alternate screen (full-screen app) rather than the main
     /// one, so it is only shown while that screen is active.
     alt: bool,
+    /// iTerm2 images are attached to cells (like WezTerm): the cells under the
+    /// image are stamped with this foreground marker, and the image is dropped
+    /// as soon as any of them is overwritten or erased. `None` for kitty
+    /// placements, which have explicit delete commands.
+    marker: Option<[u8; 3]>,
 }
 
 /// One image ready to draw: pixel data plus the cell rectangle it covers.
 pub struct PaneGraphic {
     /// Stable identity for the GPU texture cache (`pane`, image, generation).
     pub key: u64,
+    /// Placement index within this image, so one texture can back several
+    /// visible runs when text overwrites part of a placeholder grid.
+    pub placement: u32,
     /// Kitty image id this placement belongs to (diagnostics/status).
     pub image_id: u32,
     /// Absolute cell rectangle `(x, y, width, height)` on the screen.
     pub cells: (u16, u16, u16, u16),
+    /// Source sub-rectangle in the image, as normalised `(u0, v0, u1, v1)`.
+    pub uv: [f32; 4],
     pub image: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
 }
+
+/// Inclusive cell bounds `(minx, miny, maxx, maxy)`.
+type Bounds = (u16, u16, u16, u16);
+
+/// Last full placeholder bounds per `(image id, generation)`.
+type FullCellMap = HashMap<(u32, u64), Bounds>;
 
 /// A partially parsed graphics command (chunked transmissions).
 #[derive(Default, Clone)]
@@ -126,6 +143,12 @@ pub struct KittyStore {
     /// Whether the pane is on the alternate screen, tracked across `feed` so
     /// screen switches can drop that screen's placements.
     alt_screen: bool,
+    /// GPU cell size, needed to size (and stamp) iTerm2 images at the moment
+    /// they arrive.
+    cell_px: (u32, u32),
+    /// Last fully visible placeholder rectangle per image, so an occluded
+    /// frame still maps its visible runs to the right part of the image.
+    full_cells: RefCell<FullCellMap>,
 }
 
 impl KittyStore {
@@ -169,7 +192,7 @@ impl KittyStore {
                             let cursor = parser.screen().cursor_position();
                             match kind {
                                 Start::Apc => self.handle_apc(body, cursor, &mut replies),
-                                _ => self.handle_osc(body, cursor),
+                                _ => self.handle_osc(body, cursor, parser),
                             }
                             i += 2 + end + term;
                             fed = i;
@@ -316,7 +339,7 @@ impl KittyStore {
     /// cursor. `width`/`height` given as bare numbers are cell counts; the
     /// `NNNpx` form (`ratatui-image`) is ignored and the size derived from the
     /// image, which was already sized to fit its area.
-    fn handle_osc(&mut self, body: &[u8], cursor: (u16, u16)) {
+    fn handle_osc(&mut self, body: &[u8], cursor: (u16, u16), parser: &mut vt100::Parser) {
         let Ok(text) = std::str::from_utf8(body) else {
             return;
         };
@@ -359,6 +382,7 @@ impl KittyStore {
         let (row, col) = cursor;
         // One image per cell position: a redraw replaces the previous one.
         self.placements.retain(|p| !(p.col == col && p.row == row));
+        let marker = marker_color(id);
         self.placements.push(Placement {
             image_id: id,
             col,
@@ -366,11 +390,61 @@ impl KittyStore {
             cols,
             rows,
             alt: self.alt_screen,
+            marker: Some(marker),
         });
+        // WezTerm attaches iTerm2 images to their cells, so overwriting a cell
+        // removes the image. Stamp the covered cells with a unique foreground
+        // colour (invisible on spaces) so `graphics` can tell when that happens:
+        // any later write or erase replaces the marker and drops the image.
+        self.stamp(parser, col, row, cols, rows, width, height, marker);
         if self.placements.len() > MAX_IMAGES {
             self.placements.remove(0);
         }
         log::debug!("iterm2: image {id} {width}x{height} at ({col},{row})");
+    }
+
+    /// Paint the image's cell rectangle with marker-coloured spaces, restoring
+    /// the cursor and SGR state afterwards so the hosted program never notices.
+    #[allow(clippy::too_many_arguments)]
+    fn stamp(
+        &self,
+        parser: &mut vt100::Parser,
+        col: u16,
+        row: u16,
+        cols: u16,
+        rows: u16,
+        width: u32,
+        height: u32,
+        marker: [u8; 3],
+    ) {
+        let (screen_rows, screen_cols) = parser.screen().size();
+        if col >= screen_cols || row >= screen_rows {
+            return;
+        }
+        let (cols, rows) = placement_cells(cols, rows, width, height, self.cell_px());
+        let cols = cols.min(screen_cols - col).max(1);
+        let rows = rows.min(screen_rows - row).max(1);
+        let spaces = " ".repeat(cols as usize);
+        let mut seq = Vec::with_capacity(64 + rows as usize * (spaces.len() + 24));
+        // ESC 7 / ESC 8 save and restore the cursor *and* SGR state.
+        seq.extend_from_slice(b"\x1b7");
+        seq.extend_from_slice(
+            format!("\x1b[38;2;{};{};{}m", marker[0], marker[1], marker[2]).as_bytes(),
+        );
+        for y in 0..rows {
+            // Keep each row's background so dropping the image reveals the
+            // program's own colours rather than the marker stamp.
+            let bg = parser
+                .screen()
+                .cell(row + y, col)
+                .map(|c| c.bgcolor())
+                .unwrap_or(vt100::Color::Default);
+            push_bg(&mut seq, bg);
+            seq.extend_from_slice(format!("\x1b[{};{}H", row + y + 1, col + 1).as_bytes());
+            seq.extend_from_slice(spaces.as_bytes());
+        }
+        seq.extend_from_slice(b"\x1b8");
+        parser.process(&seq);
     }
 
     /// Next synthetic id for a protocol-less image (iTerm2). The high bit keeps
@@ -448,6 +522,7 @@ impl KittyStore {
         self.images.remove(&id);
         self.color.remove(&low24(id));
         self.order.retain(|&x| x != id);
+        self.full_cells.borrow_mut().retain(|(image, _), _| *image != id);
     }
 
     /// Record a direct placement at `cursor`.
@@ -465,6 +540,7 @@ impl KittyStore {
             cols: control.cols.unwrap_or(0),
             rows: control.rows.unwrap_or(0),
             alt: self.alt_screen,
+            marker: None,
         });
         // Bound placements too (a runaway app could otherwise grow this).
         if self.placements.len() > MAX_IMAGES {
@@ -489,15 +565,34 @@ impl KittyStore {
         out
     }
 
+    /// GPU cell size in pixels, pushed by the pane whenever it changes.
+    pub fn set_cell_px(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 && self.cell_px != (width, height) {
+            self.cell_px = (width, height);
+            self.full_cells.get_mut().clear();
+        }
+    }
+
+    fn cell_px(&self) -> (u32, u32) {
+        if self.cell_px.0 > 0 && self.cell_px.1 > 0 {
+            self.cell_px
+        } else {
+            (10, 20)
+        }
+    }
+
     /// Forget direct placements: their absolute cells no longer match after a
     /// pane resize, so keeping them would leave stale art over the new layout.
     /// The program redraws whatever it still wants.
     pub fn clear_placements(&mut self) {
         self.placements.clear();
+        self.full_cells.get_mut().clear();
     }
 
     /// Group placeholder cells by the image id encoded in their foreground
-    /// colour and map each group's bounding box onto its image.
+    /// colour. Text can overwrite individual cells (a modal popup over album
+    /// art), so emit one run per contiguous visible rectangle instead of one
+    /// bounding box that would cover the text again.
     fn placeholders(
         &self,
         screen: &vt100::Screen,
@@ -506,8 +601,8 @@ impl KittyStore {
         out: &mut Vec<PaneGraphic>,
     ) {
         let (rows, cols) = screen.size();
-        // colour -> inclusive bounding box (minx, miny, maxx, maxy).
-        let mut boxes: HashMap<u32, (u16, u16, u16, u16)> = HashMap::new();
+        // colour -> placeholder cells, in row-major screen order.
+        let mut cells: HashMap<u32, Vec<(u16, u16)>> = HashMap::new();
         for row in 0..rows {
             for col in 0..cols {
                 let Some(cell) = screen.cell(row, col) else {
@@ -520,33 +615,58 @@ impl KittyStore {
                     continue;
                 };
                 let key = (r as u32) << 16 | (g as u32) << 8 | b as u32;
-                let e = boxes.entry(key).or_insert((col, row, col, row));
-                e.0 = e.0.min(col);
-                e.1 = e.1.min(row);
-                e.2 = e.2.max(col);
-                e.3 = e.3.max(row);
+                cells.entry(key).or_default().push((row, col));
             }
         }
-        for (color, (minx, miny, maxx, maxy)) in boxes {
+        for (color, cells) in cells {
             let Some(&id) = self.color.get(&color) else {
                 continue;
             };
             let Some(img) = self.images.get(&id) else {
                 continue;
             };
-            out.push(PaneGraphic {
-                key: graphic_key(pane_id, id, img.generation),
-                image_id: id,
-                cells: (
-                    inner.0.saturating_add(minx),
-                    inner.1.saturating_add(miny),
-                    maxx - minx + 1,
-                    maxy - miny + 1,
-                ),
-                image: img.rgba.clone(),
-                width: img.width,
-                height: img.height,
-            });
+            let Some(observed) = cell_bounds(&cells) else {
+                continue;
+            };
+            // Text can hide part of the grid (a modal popup over album art).
+            // Keep the last fully visible rectangle so the visible runs still
+            // sample the right part of the image instead of stretching it.
+            let cache_key = (id, img.generation);
+            let full = {
+                let mut cache = self.full_cells.borrow_mut();
+                match cache.get(&cache_key).copied() {
+                    Some(known) if contains_rect(known, observed) => known,
+                    _ => {
+                        cache.insert(cache_key, observed);
+                        observed
+                    }
+                }
+            };
+            let (minx, miny, maxx, maxy) = full;
+            let full_w = (maxx - minx + 1) as f32;
+            let full_h = (maxy - miny + 1) as f32;
+            for (placement, (x, y, w, h)) in placeholder_rects(&cells).into_iter().enumerate() {
+                out.push(PaneGraphic {
+                    key: graphic_key(pane_id, id, img.generation),
+                    placement: placement as u32,
+                    image_id: id,
+                    cells: (
+                        inner.0.saturating_add(x),
+                        inner.1.saturating_add(y),
+                        w,
+                        h,
+                    ),
+                    uv: [
+                        (x - minx) as f32 / full_w,
+                        (y - miny) as f32 / full_h,
+                        (x + w - minx) as f32 / full_w,
+                        (y + h - miny) as f32 / full_h,
+                    ],
+                    image: img.rgba.clone(),
+                    width: img.width,
+                    height: img.height,
+                });
+            }
         }
     }
 
@@ -569,18 +689,17 @@ impl KittyStore {
             let Some(img) = self.images.get(&p.image_id) else {
                 continue;
             };
-            let (cols, rows) = if p.cols > 0 && p.rows > 0 {
-                (p.cols, p.rows)
-            } else {
-                (
-                    div_ceil_u32(img.width, cell_px.0.max(1)).min(u16::MAX as u32) as u16,
-                    div_ceil_u32(img.height, cell_px.1.max(1)).min(u16::MAX as u32) as u16,
-                )
-            };
+            let (cols, rows) = placement_cells(p.cols, p.rows, img.width, img.height, cell_px);
             let cols = cols.min(screen_cols - p.col).max(1);
             let rows = rows.min(screen_rows - p.row).max(1);
+            if let Some(marker) = p.marker
+                && !marker_intact(screen, p.col, p.row, cols, rows, marker)
+            {
+                continue;
+            }
             out.push(PaneGraphic {
                 key: graphic_key(pane_id, p.image_id, img.generation),
+                placement: 0,
                 image_id: p.image_id,
                 cells: (
                     inner.0.saturating_add(p.col),
@@ -588,6 +707,7 @@ impl KittyStore {
                     cols,
                     rows,
                 ),
+                uv: [0.0, 0.0, 1.0, 1.0],
                 image: img.rgba.clone(),
                 width: img.width,
                 height: img.height,
@@ -751,9 +871,134 @@ fn graphic_key(pane_id: usize, image_id: u32, generation: u64) -> u64 {
     x
 }
 
+/// Inclusive bounding box `(minx, miny, maxx, maxy)` of placeholder cells.
+fn cell_bounds(cells: &[(u16, u16)]) -> Option<Bounds> {
+    let &(row, col) = cells.first()?;
+    let mut bounds = (col, row, col, row);
+    for &(row, col) in &cells[1..] {
+        bounds.0 = bounds.0.min(col);
+        bounds.1 = bounds.1.min(row);
+        bounds.2 = bounds.2.max(col);
+        bounds.3 = bounds.3.max(row);
+    }
+    Some(bounds)
+}
+
+/// Whether `inner` lies entirely inside `outer`.
+fn contains_rect(outer: Bounds, inner: Bounds) -> bool {
+    outer.0 <= inner.0 && outer.1 <= inner.1 && outer.2 >= inner.2 && outer.3 >= inner.3
+}
+
+/// Merge placeholder cells into the largest contiguous rectangles that are
+/// still visible. Rows with the same horizontal span are merged vertically.
+fn placeholder_rects(cells: &[(u16, u16)]) -> Vec<(u16, u16, u16, u16)> {
+    // Group into horizontal runs per row (input is row-major).
+    let mut rows: Vec<(u16, Vec<(u16, u16)>)> = Vec::new();
+    for &(row, col) in cells {
+        match rows.last_mut() {
+            Some((last_row, runs)) if *last_row == row => match runs.last_mut() {
+                Some((_, end)) if end.saturating_add(1) == col => *end = col,
+                _ => runs.push((col, col)),
+            },
+            _ => rows.push((row, vec![(col, col)])),
+        }
+    }
+
+    // span -> (start_row, end_row), carried across consecutive rows.
+    let mut active: HashMap<(u16, u16), (u16, u16)> = HashMap::new();
+    let mut rects = Vec::new();
+    for (row, runs) in rows {
+        let mut next = HashMap::new();
+        for span in runs {
+            let (start_row, _) = active.remove(&span).unwrap_or((row, row));
+            next.insert(span, (start_row, row));
+        }
+        for ((start, end), (start_row, end_row)) in active.drain() {
+            rects.push((
+                start,
+                start_row,
+                end - start + 1,
+                end_row - start_row + 1,
+            ));
+        }
+        active = next;
+    }
+    for ((start, end), (start_row, end_row)) in active {
+        rects.push((
+            start,
+            start_row,
+            end - start + 1,
+            end_row - start_row + 1,
+        ));
+    }
+    rects.sort_by_key(|&(x, y, _, _)| (y, x));
+    rects
+}
+
 /// `a / b` rounded up.
 fn div_ceil_u32(a: u32, b: u32) -> u32 {
     a.div_ceil(b)
+}
+
+/// Cell rectangle of a placement: explicit `c`/`r` when both are given,
+/// otherwise derived from the image's pixel size and the cell size.
+fn placement_cells(
+    cols: u16,
+    rows: u16,
+    width: u32,
+    height: u32,
+    (cell_w, cell_h): (u32, u32),
+) -> (u16, u16) {
+    if cols > 0 && rows > 0 {
+        (cols, rows)
+    } else {
+        (
+            div_ceil_u32(width, cell_w.max(1)).min(u16::MAX as u32) as u16,
+            div_ceil_u32(height, cell_h.max(1)).min(u16::MAX as u32) as u16,
+        )
+    }
+}
+
+/// Append the SGR that selects `color` as the background.
+fn push_bg(seq: &mut Vec<u8>, color: vt100::Color) {
+    let sgr = match color {
+        vt100::Color::Default => String::from("\x1b[49m"),
+        vt100::Color::Idx(i) => format!("\x1b[48;5;{i}m"),
+        vt100::Color::Rgb(r, g, b) => format!("\x1b[48;2;{r};{g};{b}m"),
+    };
+    seq.extend_from_slice(sgr.as_bytes());
+}
+
+/// Invisible marker colour for an iTerm2 image's cells. The leading `1` keeps
+/// it clear of the truecolor values programs normally pick, and the id bytes
+/// keep overlapping placements from sharing a marker.
+fn marker_color(id: u32) -> [u8; 3] {
+    [1, (id >> 8) as u8, id as u8]
+}
+
+/// Whether every cell the image was stamped on still carries the marker. Any
+/// text, erase, or scrolling write replaces the marker, which is exactly when
+/// WezTerm would drop the cell-attached image.
+fn marker_intact(
+    screen: &vt100::Screen,
+    col: u16,
+    row: u16,
+    cols: u16,
+    rows: u16,
+    marker: [u8; 3],
+) -> bool {
+    let want = vt100::Color::Rgb(marker[0], marker[1], marker[2]);
+    for y in row..row.saturating_add(rows) {
+        for x in col..col.saturating_add(cols) {
+            let Some(cell) = screen.cell(y, x) else {
+                return false;
+            };
+            if cell.contents() != " " || cell.fgcolor() != want {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ use ratatui_wgpu::PostProcessor;
 use ratatui_wgpu::wgpu;
 use ratatui_wgpu::wgpu::util::DeviceExt;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -43,16 +44,21 @@ pub struct Dot {
 /// re-uploaded only when the image actually changes.
 pub struct Graphic {
     pub key: u64,
+    /// Placement index for this image. One image can be drawn as several
+    /// visible runs when text overwrites part of its placeholder grid.
+    pub placement: u32,
     pub rgba: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     /// Destination rectangle in physical pixels: `(x, y, w, h)`.
     pub rect: (f32, f32, f32, f32),
+    /// Source sub-rectangle in the image, as normalised `(u0, v0, u1, v1)`.
+    pub uv: [f32; 4],
 }
 
 /// An uploaded graphic texture plus its current rectangle.
 struct GraphicLayer {
-    key: u64,
+    placement: (u64, u32),
     layer: Layer,
     rect: (f32, f32, f32, f32),
 }
@@ -88,6 +94,8 @@ pub struct ImagePostProcessor {
     overlay: Option<Layer>,
     /// Kitty graphics images for the visible panes, uploaded and cached by key.
     graphics: Vec<GraphicLayer>,
+    /// Uploaded textures keyed by image identity, shared by all visible runs.
+    graphic_textures: HashMap<u64, Arc<wgpu::Texture>>,
     /// Graphics handed over by the window host, applied on the next `process`.
     pending_graphics: Option<Vec<Graphic>>,
     /// Terminal cursor drawn as a thin quad (bar/underline) over the text.
@@ -112,7 +120,7 @@ struct Stage {
 
 /// An uploaded texture with its rectangle uniform and bind group.
 struct Layer {
-    _texture: wgpu::Texture,
+    _texture: Arc<wgpu::Texture>,
     bind_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
 }
@@ -124,7 +132,11 @@ struct Pending {
     height: u32,
     ndc: [f32; 4],
     alpha: f32,
+    uv: [f32; 4],
 }
+
+/// Sample the whole texture.
+const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 const TEXT_WGSL: &str = r#"
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
@@ -169,7 +181,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
 
 const IMAGE_WGSL: &str = r#"
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-struct Params { ndc: vec4<f32>, extra: vec4<f32> };
+struct Params { ndc: vec4<f32>, extra: vec4<f32>, uv: vec4<f32> };
 
 @group(0) @binding(0) var t: texture_2d<f32>;
 @group(0) @binding(1) var s: sampler;
@@ -184,7 +196,7 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
     let y = mix(p.ndc.y, p.ndc.w, c.y);
     var o: VOut;
     o.pos = vec4<f32>(x, y, 0.0, 1.0);
-    o.uv = vec2<f32>(c.x, c.y);
+    o.uv = vec2<f32>(mix(p.uv.x, p.uv.z, c.x), mix(p.uv.y, p.uv.w, c.y));
     return o;
 }
 
@@ -241,6 +253,7 @@ impl ImagePostProcessor {
                 height: 1,
                 ndc: [0.0, 0.0, 1.0, 1.0],
                 alpha: 1.0,
+                uv: FULL_UV,
             });
         }
     }
@@ -264,6 +277,7 @@ impl ImagePostProcessor {
             height,
             ndc: [-1.0, -1.0, 1.0, 1.0],
             alpha: self.opacity,
+            uv: FULL_UV,
         });
     }
 
@@ -293,6 +307,7 @@ impl ImagePostProcessor {
             height,
             ndc: [0.0, 0.0, 1.0, 1.0],
             alpha: 1.0,
+            uv: FULL_UV,
         });
     }
 
@@ -348,62 +363,78 @@ impl ImagePostProcessor {
         }
     }
 
-    /// Apply the pending graphics set: reuse textures whose `key` is unchanged
-    /// (only their position is refreshed), upload new ones, drop departed ones.
+    /// Apply the pending graphics set: reuse a texture per image and a layer
+    /// per visible placement, so a static album cover is not re-uploaded every
+    /// frame even when text splits it into several runs.
     fn apply_graphics(&mut self, queue: &wgpu::Queue, sw: f32, sh: f32) {
         let Some(incoming) = self.pending_graphics.take() else {
             return;
         };
-        let mut old: std::collections::HashMap<u64, GraphicLayer> =
+        let mut old: HashMap<(u64, u32), GraphicLayer> =
             std::mem::take(&mut self.graphics)
                 .into_iter()
-                .map(|g| (g.key, g))
+                .map(|g| (g.placement, g))
                 .collect();
         let mut out = Vec::with_capacity(incoming.len());
+        let mut live = HashSet::new();
         for g in incoming {
+            let placement = (g.key, g.placement);
             let ndc = self.ndc_for(g.rect, sw, sh);
-            let layer = match old.remove(&g.key) {
-                Some(existing) => existing.layer,
+            let layer = match old.remove(&placement) {
+                Some(existing) => {
+                    self.write_image_params(queue, &existing.layer, ndc, 1.0, g.uv);
+                    existing.layer
+                }
                 None => {
-                    let layer = self.upload(
-                        queue,
-                        &Pending {
-                            rgba: g.rgba.as_ref().clone(),
-                            width: g.width,
-                            height: g.height,
-                            ndc: [0.0, 0.0, 1.0, 1.0],
-                            alpha: 1.0,
-                        },
-                        "kitty",
-                    );
-                    log::info!(
-                        "kitty: graphic {:x} uploaded {}x{} px at {:?}",
-                        g.key,
-                        g.width,
-                        g.height,
-                        g.rect
-                    );
-                    layer
+                    let texture = match self.graphic_textures.get(&g.key) {
+                        Some(texture) => texture.clone(),
+                        None => {
+                            let texture = self.create_texture(
+                                queue,
+                                g.rgba.as_slice(),
+                                g.width,
+                                g.height,
+                                "kitty",
+                            );
+                            self.graphic_textures.insert(g.key, texture.clone());
+                            log::info!(
+                                "kitty: graphic {:x} uploaded {}x{} px",
+                                g.key,
+                                g.width,
+                                g.height
+                            );
+                            texture
+                        }
+                    };
+                    self.bind_layer(texture, ndc, 1.0, g.uv, "kitty")
                 }
             };
-            self.write_image_params(queue, &layer, ndc, 1.0);
+            live.insert(g.key);
             out.push(GraphicLayer {
-                key: g.key,
+                placement,
                 layer,
                 rect: g.rect,
             });
         }
+        self.graphic_textures.retain(|key, _| live.contains(key));
         self.graphics = out;
     }
 
-    fn upload(&self, queue: &wgpu::Queue, p: &Pending, label: &str) -> Layer {
-        let texture = self.device.create_texture_with_data(
+    fn create_texture(
+        &self,
+        queue: &wgpu::Queue,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        label: &str,
+    ) -> Arc<wgpu::Texture> {
+        Arc::new(self.device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
-                    width: p.width,
-                    height: p.height,
+                    width,
+                    height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -414,13 +445,23 @@ impl ImagePostProcessor {
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            &p.rgba,
-        );
+            rgba,
+        ))
+    }
+
+    fn bind_layer(
+        &self,
+        texture: Arc<wgpu::Texture>,
+        ndc: [f32; 4],
+        alpha: f32,
+        uv: [f32; 4],
+        label: &str,
+    ) -> Layer {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let premult = if self.premultiplied { 1.0f32 } else { 0.0f32 };
         let uniform = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
-            contents: &params2_bytes(&p.ndc, p.alpha, premult),
+            contents: &params2_bytes(&ndc, alpha, premult, &uv),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -448,9 +489,25 @@ impl ImagePostProcessor {
         }
     }
 
-    fn write_image_params(&self, queue: &wgpu::Queue, layer: &Layer, ndc: [f32; 4], alpha: f32) {
+    fn upload(&self, queue: &wgpu::Queue, p: &Pending, label: &str) -> Layer {
+        let texture = self.create_texture(queue, &p.rgba, p.width, p.height, label);
+        self.bind_layer(texture, p.ndc, p.alpha, p.uv, label)
+    }
+
+    fn write_image_params(
+        &self,
+        queue: &wgpu::Queue,
+        layer: &Layer,
+        ndc: [f32; 4],
+        alpha: f32,
+        uv: [f32; 4],
+    ) {
         let premult = if self.premultiplied { 1.0f32 } else { 0.0f32 };
-        queue.write_buffer(&layer.uniform, 0, &params2_bytes(&ndc, alpha, premult));
+        queue.write_buffer(
+            &layer.uniform,
+            0,
+            &params2_bytes(&ndc, alpha, premult, &uv),
+        );
     }
 
     fn ndc_for(&self, rect: (f32, f32, f32, f32), sw: f32, sh: f32) -> [f32; 4] {
@@ -497,14 +554,18 @@ impl ImagePostProcessor {
 /// Bytes per braille vertex (`pos` 2×f32 + `color` 4×f32).
 const BRAILLE_VERTEX_BYTES: usize = 24;
 
-/// `ndc + (alpha, premultiplied)` packed as two 16-byte aligned vec4s.
-fn params2_bytes(ndc: &[f32; 4], alpha: f32, premult: f32) -> [u8; 32] {
-    let mut out = [0u8; 32];
+/// `ndc + (alpha, premultiplied) + uv` packed as three 16-byte vec4s.
+fn params2_bytes(ndc: &[f32; 4], alpha: f32, premult: f32, uv: &[f32; 4]) -> [u8; 48] {
+    let mut out = [0u8; 48];
     for (i, f) in ndc.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
     }
     out[16..20].copy_from_slice(&alpha.to_le_bytes());
     out[20..24].copy_from_slice(&premult.to_le_bytes());
+    for (i, f) in uv.iter().enumerate() {
+        let start = 32 + i * 4;
+        out[start..start + 4].copy_from_slice(&f.to_le_bytes());
+    }
     out
 }
 
@@ -594,6 +655,7 @@ impl PostProcessor for ImagePostProcessor {
             backdrop: None,
             overlay: None,
             graphics: Vec::new(),
+            graphic_textures: HashMap::new(),
             pending_graphics: None,
             cursor: None,
             cursor_color: None,
@@ -635,14 +697,14 @@ impl PostProcessor for ImagePostProcessor {
         self.apply_graphics(queue, sw, sh);
 
         if let Some(b) = &self.backdrop {
-            self.write_image_params(queue, b, [-1.0, -1.0, 1.0, 1.0], self.opacity);
+            self.write_image_params(queue, b, [-1.0, -1.0, 1.0, 1.0], self.opacity, FULL_UV);
         }
         if let (Some(o), Some(rect)) = (&self.overlay, self.rect) {
-            self.write_image_params(queue, o, self.ndc_for(rect, sw, sh), 1.0);
+            self.write_image_params(queue, o, self.ndc_for(rect, sw, sh), 1.0, FULL_UV);
         }
         if let (Some(_), Some(rect)) = (&self.cursor, self.cursor_rect)
             && let Some(c) = &self.cursor {
-                self.write_image_params(queue, c, self.ndc_for(rect, sw, sh), 1.0);
+                self.write_image_params(queue, c, self.ndc_for(rect, sw, sh), 1.0, FULL_UV);
             }
 
         // Braille dots are solid quads drawn over the text (the UI blanks the
