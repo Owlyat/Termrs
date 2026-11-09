@@ -282,6 +282,13 @@ impl Pane {
         // as iTerm2-capable. Without it they detect nothing usable (the kitty
         // capability reply is dropped by ConPTY) and fall back to half-blocks.
         cmd.env("TERM_PROGRAM", "WezTerm");
+        // Point `termrs list` / `termrs split-pane` at this instance, like
+        // `$TMUX`: the endpoint is keyed by the *server's* pid, which the CLI
+        // process cannot otherwise know.
+        cmd.env(
+            crate::ipc::IPC_ENV,
+            crate::ipc::ipc_path().to_string_lossy().as_ref(),
+        );
         // cmd.exe prompt with an OSC 133;A marker ($E = ESC), so yank can
         // find exactly where a command's output starts. Other shells ignore
         // PROMPT, and users can override it in their own profile.
