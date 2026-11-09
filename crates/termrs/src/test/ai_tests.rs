@@ -170,6 +170,70 @@
         ));
     }
 
+    /// The command may sit on the SAME line as the ```answer tag, exactly as
+    /// the prompt example shows ("```answer <command> ```"). Small local
+    /// models copy that shape instead of opening a new line.
+    #[test]
+    fn answer_fence_accepts_same_line_command() {
+        let a = "```answer dir\n```";
+        assert_eq!(answer_fence(a), Some("dir".into()));
+        assert_eq!(extract_command(a), "dir");
+        assert!(matches!(parse_probe(a), Probe::Answer(ref c) if c == "dir"));
+        // Optional colon and surrounding prose still work.
+        assert_eq!(
+            answer_fence("Here:\n```answer: git status\n```\nrun it"),
+            Some("git status".into())
+        );
+        // Not an `answer` tag: leave it to the other extractors.
+        assert_eq!(answer_fence("```answers nope\n```"), None);
+    }
+
+    /// llama.cpp echoes `> <prompt>` to stdout, and the prompt embeds JSON
+    /// examples. The echo must be dropped or the parser mistakes the example
+    /// query (`{'action':'db',...}`) for the model's reply.
+    #[test]
+    fn prompt_echo_never_shadows_the_answer() {
+        let fence = "> Use {'action':'db','query':'<keywords>','limit':10} first.\n\
+                     ```answer dir\n```\nExiting...";
+        assert_eq!(strip_prompt_echo(fence), "```answer dir\n```\nExiting...");
+        assert_eq!(parse_probe(fence), Probe::Answer("dir".into()));
+        assert_eq!(extract_command(fence), "dir");
+
+        let json = "> Use {'action':'db','query':'<keywords>'} if needed.\n\
+                    {'action':'answer','command':'dir'}\nExiting...";
+        assert_eq!(parse_probe(json), Probe::Answer("dir".into()));
+        assert_eq!(extract_command(json), "dir");
+    }
+
+    /// Visible reasoning can repeat the prompt's JSON examples; it must be
+    /// dropped so the real answer (fence or JSON) is the one parsed.
+    #[test]
+    fn reasoning_block_never_shadows_the_answer() {
+        assert_eq!(
+            strip_reasoning("[Start thinking]\nx[End thinking]\ny"),
+            "\ny"
+        );
+        let fence = "[Start thinking]\nI would use {'action':'db','query':'x'}\n\
+                     [End thinking]\n\n```answer dir\n```\nExiting...";
+        assert_eq!(parse_probe(fence), Probe::Answer("dir".into()));
+        assert_eq!(extract_command(fence), "dir");
+
+        let json = "[Start thinking]\nexample {'action':'db','query':'x'}\n\
+                    [End thinking]\n{'action':'answer','command':'dir'}";
+        assert_eq!(parse_probe(json), Probe::Answer("dir".into()));
+        assert_eq!(extract_command(json), "dir");
+
+        // A closing marker with no opening: preceding text is reasoning.
+        let leaked = "noise {'action':'db','query':'x'}\n[End thinking]\n\
+                      ```answer dir\n```";
+        assert_eq!(parse_probe(leaked), Probe::Answer("dir".into()));
+
+        // Unclosed block: the opening marker is dropped, answer still wins.
+        let unclosed =
+            "[Start thinking]\n{'action':'db','query':'x'}\n```answer dir\n```";
+        assert_eq!(parse_probe(unclosed), Probe::Answer("dir".into()));
+    }
+
     /// `which` / `help` / `answer` JSON probes classify correctly, including
     /// inside fences; bare `exec` of a real command is denied, help-style
     /// `exec` is honoured as `help`.

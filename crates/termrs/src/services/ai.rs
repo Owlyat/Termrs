@@ -331,7 +331,9 @@ fn run_raw_inner(
     }
     let answer = String::from_utf8_lossy(&stdout);
     // Strip ANSI (llama-cli prints a coloured banner) before extracting.
-    let plain = crate::ansi::strip_ansi_markers(&answer).0;
+    // Also drop the chat CLI's `> <prompt>` echo: it repeats the prompt's
+    // JSON examples and would otherwise be parsed as the model's reply.
+    let plain = strip_cli_noise(&crate::ansi::strip_ansi_markers(&answer).0);
     log::debug!("ai reply ({} chars): {}", plain.len(), truncate(plain.trim(), 1000));
     Ok(plain)
 }
@@ -493,6 +495,8 @@ pub fn shell_directive(shell: &str) -> String {
 /// Classify one raw AI reply. JSON inside a fence is accepted; the `answer`
 /// fence wins over `answer` JSON; anything without a probe is [`Probe::Legacy`].
 fn parse_probe(raw: &str) -> Probe {
+    let stripped = strip_cli_noise(raw);
+    let raw = stripped.as_str();
     if let Some(cmd) = answer_fence(raw) {
         return Probe::Answer(cmd);
     }
@@ -879,8 +883,25 @@ fn answer_fence(s: &str) -> Option<String> {
                 let cmd = clean(&buf);
                 return if cmd.is_empty() { None } else { Some(cmd) };
             }
-            if rest.trim().to_ascii_lowercase().starts_with("answer") {
+            // `answer` tag: the command may follow on the SAME line
+            // (```answer dir) as the prompt's example shows, or start on
+            // the next line (```answer\n dir). Capture both.
+            let tag_ok = rest
+                .get(..6)
+                .is_some_and(|t| t.eq_ignore_ascii_case("answer"));
+            let after_tag = rest.get(6..).unwrap_or("");
+            let starts_ok = after_tag
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == ':');
+            if tag_ok && starts_ok {
                 inside = true;
+                let after = after_tag.trim_start();
+                let after = after.strip_prefix(':').unwrap_or(after).trim_start();
+                if !after.is_empty() {
+                    buf.push_str(after);
+                    buf.push('\n');
+                }
             }
             continue;
         }
@@ -1210,11 +1231,77 @@ fn split_quoted(s: &str) -> Vec<String> {
     out
 }
 
+/// Drop the chat CLI's `> <prompt>` echo line(s).
+///
+/// Some CLIs (llama.cpp's chat mode via `-p`) print the user prompt back to
+/// stdout before answering. The prompt embeds JSON examples like
+/// `{'action':'db',...}`, so leaving the echo in makes the parser read the
+/// example as the model's query and it never sees the real reply. Echo lines
+/// are exactly the ones the legacy extractor already skips, so nothing that
+/// would have been a valid answer is lost.
+fn strip_prompt_echo(s: &str) -> String {
+    s.split_inclusive('\n')
+        .filter(|line| {
+            let start = line.trim_start();
+            !(start.starts_with("> ") || start.trim_end() == ">")
+        })
+        .collect()
+}
+
+/// Remove the model's visible reasoning trace from `s`.
+///
+/// Chat CLIs (llama.cpp chat mode, Qwythos/DeepSeek templates) print a
+/// thinking block to stdout next to the answer. Its text can repeat the
+/// prompt's JSON examples, so a stray `{...}` there would be parsed as the
+/// model's query before the real answer is seen. Fixed literal markers, no
+/// regex needed; only the text after the last closing marker is kept.
+fn strip_reasoning(s: &str) -> String {
+    // (open, close) marker pairs. Templates differ, so cover the common
+    // shapes; matching is case-sensitive because the markers are.
+    const PAIRS: &[(&str, &str)] = &[
+        ("[Start thinking]", "[End thinking]"),
+        ("<|think|>", "<|/think|>"),
+        ("<thinking>", "</thinking>"),
+    ];
+    let mut out = s.to_string();
+    for (open, close) in PAIRS {
+        // Drop complete blocks; there may be several.
+        while let Some(start) = out.find(open) {
+            match out[start + open.len()..].find(close) {
+                Some(rel) => {
+                    let end = start + open.len() + rel + close.len();
+                    out.replace_range(start..end, "");
+                }
+                None => {
+                    // Unclosed block: drop only the opening marker so a
+                    // reply that follows it is not lost.
+                    out.replace_range(start..start + open.len(), "");
+                    break;
+                }
+            }
+        }
+        // A closing marker with no opening (streaming leak / truncation):
+        // everything up to and including it is reasoning.
+        if let Some(end) = out.rfind(close) {
+            out.replace_range(..end + close.len(), "");
+        }
+    }
+    out
+}
+
+/// Strip all CLI chatter that can shadow the answer: the `> <prompt>` echo
+/// and the model's reasoning block.
+fn strip_cli_noise(s: &str) -> String {
+    strip_reasoning(&strip_prompt_echo(s))
+}
+
 /// Pull a shell command out of an AI answer: an ```answer fence first, then
 /// the first fenced block, else the last non-empty line; `$ `/`> ` prompts
 /// are stripped. Always a single line (newlines become spaces) so typing it
 /// cannot fire stray Enters.
 pub fn extract_command(answer: &str) -> String {
+    let stripped = strip_cli_noise(answer);
+    let answer = stripped.as_str();
     if let Some(cmd) = answer_fence(answer) {
         return cmd;
     }
