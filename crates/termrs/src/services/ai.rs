@@ -271,6 +271,10 @@ fn run_raw_inner(
 
     let mut cmd = shell(&line);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // The command line carries only references to these; the text itself
+    // never becomes shell syntax (see `apply_placeholders`).
+    cmd.env(PROMPT_ENV, flatten(&prompt));
+    cmd.env(QUESTION_ENV, flatten(question));
     if !has_placeholder {
         cmd.stdin(Stdio::piped());
     }
@@ -1007,7 +1011,7 @@ fn help_probe(tool: &str) -> String {
     let tool = first_token(tool.trim());
     if !valid_tool_name(&tool) {
         return format!(
-            "REFUSED: {tool:?} is not a plain tool name (single token, letters/digits/._-+ and path separators only)"
+            "REFUSED: {tool:?} is not a plain tool name (one token of letters/digits/._+ with no path)"
         );
     }
     if which_tool(&tool).is_none() {
@@ -1046,12 +1050,16 @@ fn help_body_len(out: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// A tool name is safe for a help probe: one token, no shell metacharacters.
+/// A tool name is safe for a help probe: one bare token, no shell
+/// metacharacters and no path. Paths and leading dashes are refused because a
+/// probe *runs* `<tool> --help`: `./deploy.sh` (or `rm`) would execute the
+/// user's script instead of reading usage text.
 fn valid_tool_name(tool: &str) -> bool {
     !tool.is_empty()
         && tool.len() <= 64
+        && !tool.starts_with('-')
         && tool.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '\\' | ':')
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')
         })
 }
 
@@ -1107,14 +1115,78 @@ fn flatten(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Substitute `{prompt}` / `{question}` in the raw line. Values are flattened
-/// to one line and, when they contain spaces and the placeholder is not
-/// already inside quotes, the value is quoted so it stays one argument.
+/// Environment variables the prompt and question are handed to the AI CLI in.
+/// They exist so the command line never has to contain the text itself.
+pub(crate) const PROMPT_ENV: &str = "TERMRS_AI_PROMPT";
+pub(crate) const QUESTION_ENV: &str = "TERMRS_AI_QUESTION";
+
+/// Substitute `{prompt}` / `{question}` in the configured AI command line.
+///
+/// The value is replaced by a **reference to an environment variable**, never
+/// by the text: the conversation embeds model replies, saved commands and
+/// scraped help output, so interpolating it into a line handed to `sh -c` /
+/// `cmd /C` would let the model run arbitrary commands on the host before the
+/// user ever sees the answer. `run_raw_inner` sets the variables.
+///
 /// Returns the new line and whether any placeholder was present.
-fn apply_placeholders(line: &str, prompt: &str, question: &str) -> (String, bool) {
-    let (line, a) = substitute_placeholder(line, "{prompt}", prompt);
-    let (line, b) = substitute_placeholder(&line, "{question}", question);
+fn apply_placeholders(line: &str, _prompt: &str, _question: &str) -> (String, bool) {
+    let (line, a) = substitute_env_ref(line, "{prompt}", PROMPT_ENV);
+    let (line, b) = substitute_env_ref(&line, "{question}", QUESTION_ENV);
     (line, a || b)
+}
+
+/// The shell's reference to environment variable `name`, quoted to stay one
+/// argument in every position. `ctx` says how the placeholder was quoted in
+/// the config so the reference fits inside it.
+fn env_ref(name: &str, ctx: QuoteCtx) -> String {
+    #[cfg(windows)]
+    {
+        // `cmd` has no single-quote quoting: treat that as unquoted.
+        match ctx {
+            QuoteCtx::Double => format!("%{name}%"),
+            QuoteCtx::Single | QuoteCtx::None => format!("\"%{name}%\""),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match ctx {
+            QuoteCtx::Double => format!("${name}"),
+            // Close the single quotes, expand quoted, reopen.
+            QuoteCtx::Single => format!("'\"${name}\"'"),
+            QuoteCtx::None => format!("\"${name}\""),
+        }
+    }
+}
+
+/// How the placeholder was surrounded in the config line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteCtx {
+    None,
+    Double,
+    Single,
+}
+
+/// Replace every `placeholder` in `line` with a reference to `var`.
+fn substitute_env_ref(line: &str, placeholder: &str, var: &str) -> (String, bool) {
+    if !line.contains(placeholder) {
+        return (line.to_string(), false);
+    }
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(i) = rest.find(placeholder) {
+        out.push_str(&rest[..i]);
+        let before = out.chars().last();
+        let after = rest[i + placeholder.len()..].chars().next();
+        let ctx = match (before, after) {
+            (Some('"'), Some('"')) => QuoteCtx::Double,
+            (Some('\''), Some('\'')) => QuoteCtx::Single,
+            _ => QuoteCtx::None,
+        };
+        out.push_str(&env_ref(var, ctx));
+        rest = &rest[i + placeholder.len()..];
+    }
+    out.push_str(rest);
+    (out, true)
 }
 
 /// Replace every `placeholder` in `line`, quoting the value when needed.

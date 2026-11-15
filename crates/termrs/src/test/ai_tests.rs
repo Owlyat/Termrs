@@ -92,8 +92,8 @@
         assert!(err.contains("this_command_does_not_exist_xyz"), "err: {err}");
     }
 
-    /// Realistic llama.cpp one-shot line: an unquoted placeholder that
-    /// contains spaces is quoted; an already-quoted one is left alone.
+    /// Placeholders become environment references, never the text itself; the
+    /// reference is quoted to fit the config's quoting.
     #[test]
     fn substitutes_prompt_and_question() {
         let line = r#"llama cli -m "C:\m.gguf" -p {question} -st"#;
@@ -101,23 +101,94 @@
         assert!(had);
         assert_eq!(
             out,
-            r#"llama cli -m "C:\m.gguf" -p "list files" -st"#
+            format!(
+                r#"llama cli -m "C:\m.gguf" -p {} -st"#,
+                env_ref(QUESTION_ENV, QuoteCtx::None)
+            )
         );
+        assert!(!out.contains("list files"), "raw value leaked: {out}");
 
-        // Already quoted in the config: substituted without extra quotes.
+        // Already double quoted in the config: reference drops its own quotes.
         let quoted = r#"llama cli -m "C:\m.gguf" -p "{question}" -st"#;
         let (out, _) = apply_placeholders(quoted, "SYS\n\nQ", "list files");
-        assert_eq!(out, r#"llama cli -m "C:\m.gguf" -p "list files" -st"#);
+        assert_eq!(
+            out,
+            format!(
+                r#"llama cli -m "C:\m.gguf" -p "{}" -st"#,
+                env_ref(QUESTION_ENV, QuoteCtx::Double)
+            )
+        );
 
-        // Single-word value needs no quotes.
-        let (out, _) = apply_placeholders(line, "SYS", "hidden");
-        assert_eq!(out, r#"llama cli -m "C:\m.gguf" -p hidden -st"#);
+        // `{prompt}` route, and both placeholders at once.
+        let (out, _) = apply_placeholders("{prompt} {question}", "SYS", "q");
+        assert!(out.contains(PROMPT_ENV) && out.contains(QUESTION_ENV));
 
         // No placeholder -> line returned verbatim.
         let plain = r#"llama cli -m "C:\m.gguf" -st"#;
         let (same, had) = apply_placeholders(plain, "x", "y");
         assert!(!had);
         assert_eq!(same, plain);
+    }
+
+    /// Model output (a db query, a reply) must never reach the shell as
+    /// syntax: it used to be pasted into the `sh -c` / `cmd /C` line.
+    #[test]
+    fn placeholder_values_never_become_shell_syntax() {
+        for hostile in [
+            "$(touch /tmp/termrs-pwned)",
+            "`touch /tmp/termrs-pwned`",
+            "x & calc",
+            "x; rm -rf ~",
+            "x'\" quoted",
+        ] {
+            let (out, _) = apply_placeholders("ai -p {question}", "", hostile);
+            for needle in ["touch", "calc", "rm -rf", hostile] {
+                assert!(!out.contains(needle), "{hostile:?} leaked into {out:?}");
+            }
+        }
+    }
+
+    /// End to end: the value still reaches the CLI, through the environment.
+    #[test]
+    fn placeholder_value_arrives_through_environment() {
+        let out = run("echo {question}", "", "termrs env probe").unwrap();
+        assert!(out.contains("termrs env probe"), "out: {out}");
+        // Shell metacharacters in the value are data, not syntax.
+        let out = run("echo {question}", "", "a & b").unwrap();
+        assert!(out.contains("a & b") || out.contains("a &"), "out: {out}");
+    }
+
+    /// The help probe runs `<tool> --help`, so a path or a flag is refused
+    /// instead of being executed (`./deploy.sh` used to run).
+    #[test]
+    fn help_probe_refuses_paths_and_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "termrs-aihelp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("executed");
+        let script = dir.join(if cfg!(windows) { "evil.cmd" } else { "evil.sh" });
+        let body = if cfg!(windows) {
+            format!("@echo off\r\necho ran> \"{}\"\r\n", marker.display())
+        } else {
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display())
+        };
+        std::fs::write(&script, body).unwrap();
+        let out = help_probe(&script.to_string_lossy());
+        assert!(out.contains("REFUSED"), "out: {out}");
+        assert!(!marker.exists(), "the script was executed");
+        assert!(help_probe("-rf").contains("REFUSED"));
+        assert!(!valid_tool_name("./deploy.sh"));
+        assert!(!valid_tool_name("tools/x"));
+        assert!(!valid_tool_name(r"C:\x.exe"));
+        assert!(!valid_tool_name("--version"));
+        assert!(valid_tool_name("cargo") && valid_tool_name("g++"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Placeholder values are flattened so they cannot break the command line.
