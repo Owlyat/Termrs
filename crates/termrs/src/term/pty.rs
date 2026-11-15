@@ -6,6 +6,8 @@
 //! task, so panes strip in parallel and the UI thread stays responsive.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, bounded};
@@ -101,6 +103,40 @@ pub struct Pane {
     /// Kitty graphics received from programs in this pane (album art, charts);
     /// drawn through the GPU post-process pass.
     kitty: crate::kitty::KittyStore,
+    /// Cleared on drop to stop the reader task (see `Pane::spawn_in`).
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for Pane {
+    /// Closing a pane must end its shell: without this the child lingers (a
+    /// zombie on Unix, a shell that ignores SIGHUP anywhere) and the reader
+    /// task keeps polling a dead pty.
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+        if !exited {
+            match self.child.kill() {
+                // SIGKILL / TerminateProcess is prompt, so reaping cannot
+                // block; skip the wait if the kill itself failed.
+                Ok(()) => {
+                    if let Err(e) = self.child.wait() {
+                        log::debug!("pane {}: wait after kill failed: {e}", self.id);
+                    }
+                }
+                Err(e) => log::debug!("pane {}: kill on close failed: {e}", self.id),
+            }
+        }
+    }
+}
+
+/// Sleep between empty reads: 1 ms while output is bursty (~50 ms of
+/// consecutive empties), 5 ms once the pty is idle or closed.
+fn idle_backoff(consecutive_empty: u32) -> Duration {
+    if consecutive_empty > 50 {
+        Duration::from_millis(5)
+    } else {
+        Duration::from_millis(1)
+    }
 }
 
 /// How the child shell spells a "print my cwd" command.
@@ -116,6 +152,9 @@ const CWD_MARK: &str = "TERMRS_CWD:";
 
 /// Cap on retained plain-text output per pane (~a few thousand lines).
 const CAPTURE_CAP: usize = 512 * 1024;
+
+/// Cap on remembered OSC 133 prompt markers (see `Pane::record_output`).
+const MAX_MARKERS: usize = 4096;
 
 /// Bytes after which a quiet gap starts a new command's output.
 const CMD_GAP: std::time::Duration = std::time::Duration::from_millis(100);
@@ -313,20 +352,29 @@ impl Pane {
         // blocking reader simply waits when the UI falls behind.
         let (tx, rx) = bounded::<Chunk>(128);
         let wake = wake.clone();
+        // Cleared when the pane is dropped, so a reader parked on a closed PTY
+        // (EOF reads as `Ok(0)` / `EIO`, never a send failure) can exit.
+        let alive = Arc::new(AtomicBool::new(true));
+        let reader_alive = Arc::clone(&alive);
         rt.spawn_blocking(move || {
             let mut buf = [0u8; 8192];
             // Tail of the previous read, so an OSC 7 report split across
             // reads is still seen whole (512 chars cover any real URI).
             let mut tail = String::new();
-            loop {
+            // Consecutive empty reads: short sleeps while output is bursty,
+            // longer ones once the pty has gone quiet or closed.
+            let mut idle = 0u32;
+            while reader_alive.load(Ordering::Relaxed) {
                 match reader.read(&mut buf) {
                     Ok(0) => {
                         // No data right now (ConPTY idles like this); back
                         // off only briefly so bursty shell output is picked
                         // up with ~1ms latency instead of a full frame.
-                        std::thread::sleep(Duration::from_millis(1));
+                        idle = idle.saturating_add(1);
+                        std::thread::sleep(idle_backoff(idle));
                     }
                     Ok(n) => {
+                        idle = 0;
                         let raw = buf[..n].to_vec();
                         // Strip escape sequences here (not on the UI thread):
                         // panes do this in parallel on their own reader tasks.
@@ -359,7 +407,8 @@ impl Pane {
                     Err(_) => {
                         // Transient ConPTY blip: keep pumping instead of
                         // killing the pane's output forever.
-                        std::thread::sleep(Duration::from_millis(1));
+                        idle = idle.saturating_add(1);
+                        std::thread::sleep(idle_backoff(idle));
                     }
                 }
             }
@@ -398,6 +447,7 @@ impl Pane {
             share_status: None,
             share_out: None,
             kitty: crate::kitty::KittyStore::new(),
+            alive,
         })
     }
 
@@ -478,6 +528,13 @@ impl Pane {
         let base = self.capture.len();
         for m in marks {
             self.markers.push(base + m);
+        }
+        // Prompt markers normally trim away with the capture, but a stream of
+        // empty-text markers never grows it; bound the list so it cannot grow
+        // without limit (yank only ever reads the last two).
+        if self.markers.len() > MAX_MARKERS {
+            let excess = self.markers.len() - MAX_MARKERS / 2;
+            self.markers.drain(..excess);
         }
         // Remember bare prompt lines (no spaces, short, promptish) so a
         // prompt glued to the final output line can be trimmed later.
@@ -573,11 +630,12 @@ impl Pane {
     /// A chunk boundary can split a sequence, so the previous tail is
     /// prepended for scanning.
     fn answer_queries(&mut self, bytes: &[u8]) -> usize {
-        let mut scan = Vec::with_capacity(self.query_tail.len() + bytes.len());
+        let skip = self.query_tail.len();
+        let mut scan = Vec::with_capacity(skip + bytes.len());
         scan.extend_from_slice(&self.query_tail);
         scan.extend_from_slice(bytes);
-        let (dsr, status, cell) = count_queries(&scan);
-        let reports = count_reports(&scan);
+        let (dsr, status, cell) = count_queries(&scan, skip);
+        let reports = count_reports(&scan, skip);
         // ConPTY requests win32-input-mode on startup; track it so key events
         // can be forwarded as win32 records (press *and* release).
         let mode = match (rfind(&scan, WIN32_INPUT_ON), rfind(&scan, WIN32_INPUT_OFF)) {
@@ -1297,17 +1355,30 @@ pub(crate) fn lock_pty_tests() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Count terminal queries in `data`: `(cursor DSR, status DSR, cell-size)`.
+/// Occurrences of `needle` in `data` that end *after* byte `skip`. `skip` is
+/// the length of the tail carried over from the previous chunk: a query that
+/// lies wholly inside it was already answered, so counting it again would type
+/// a second reply (`ESC[1;1R`, `ESC[0n`, ...) into the shell.
+fn count_from(data: &[u8], needle: &[u8], skip: usize) -> usize {
+    if needle.is_empty() || data.len() < needle.len() {
+        return 0;
+    }
+    data.windows(needle.len())
+        .enumerate()
+        .filter(|(start, w)| start + needle.len() > skip && *w == needle)
+        .count()
+}
+
+/// Count terminal queries in `data`: `(cursor DSR, status DSR, cell-size)`,
+/// ignoring any that end within the first `skip` bytes (already-seen tail).
 /// Pure helper so the scanning is unit-testable without a live PTY.
 // §7 Pure helpers (no pane state): query scanning, paste, prompt heuristics.
-fn count_queries(data: &[u8]) -> (usize, usize, usize) {
-    let count = |needle: &[u8]| {
-        if data.len() < needle.len() {
-            return 0;
-        }
-        data.windows(needle.len()).filter(|w| *w == needle).count()
-    };
-    (count(DSR), count(DSR_STATUS), count(CELL_SIZE))
+fn count_queries(data: &[u8], skip: usize) -> (usize, usize, usize) {
+    (
+        count_from(data, DSR, skip),
+        count_from(data, DSR_STATUS, skip),
+        count_from(data, CELL_SIZE, skip),
+    )
 }
 
 /// Capability queries handled on top of the cursor/status/cell trio, with the
@@ -1328,18 +1399,13 @@ impl Reports {
     }
 }
 
-/// Count the capability queries in `data` (companion to `count_queries`).
-fn count_reports(data: &[u8]) -> Reports {
-    let count = |needle: &[u8]| {
-        if data.len() < needle.len() {
-            return 0;
-        }
-        data.windows(needle.len()).filter(|w| *w == needle).count()
-    };
+/// Count the capability queries in `data` (companion to `count_queries`),
+/// ignoring any that end within the first `skip` bytes.
+fn count_reports(data: &[u8], skip: usize) -> Reports {
     Reports {
-        da1: count(DA1) + count(DA1_BARE),
-        color_scheme: count(COLOR_SCHEME_QUERY),
-        bg: count(BG_QUERY),
+        da1: count_from(data, DA1, skip) + count_from(data, DA1_BARE, skip),
+        color_scheme: count_from(data, COLOR_SCHEME_QUERY, skip),
+        bg: count_from(data, BG_QUERY, skip),
         scheme_updates: match (rfind(data, COLOR_SCHEME_ON), rfind(data, COLOR_SCHEME_OFF)) {
             (Some(on), Some(off)) => Some(on > off),
             (Some(_), None) => Some(true),
@@ -1386,7 +1452,9 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
         let mut buf = Vec::with_capacity(text.len() + 12);
         buf.extend_from_slice(b"\x1b[200~");
-        buf.extend_from_slice(text.as_bytes());
+        // An embedded `ESC [ 2 0 1 ~` would end the bracket early and let the
+        // rest of the clipboard run as typed input, so ESC never goes through.
+        buf.extend(text.bytes().filter(|&b| b != 0x1b));
         buf.extend_from_slice(b"\x1b[201~");
         buf
     } else {
@@ -1596,18 +1664,18 @@ mod query_tests {
         burst.extend_from_slice(DSR_STATUS);
         burst.extend_from_slice(CELL_SIZE);
         burst.extend_from_slice(DSR);
-        assert_eq!(count_queries(&burst), (2, 1, 1));
+        assert_eq!(count_queries(&burst, 0), (2, 1, 1));
     }
 
     #[test]
     fn ignores_lookalikes_and_own_replies() {
         // Our own replies must not re-trigger: CPR `ESC[5;1R` is not
         // `ESC[5n`, and the cell reply `ESC[6;16;8t` is not `ESC[6n`.
-        assert_eq!(count_queries(b"\x1b[5;1R"), (0, 0, 0));
-        assert_eq!(count_queries(b"\x1b[6;16;8t"), (0, 0, 0));
-        assert_eq!(count_queries(b"\x1b[0n"), (0, 0, 0));
-        assert_eq!(count_queries(b"plain output"), (0, 0, 0));
-        assert_eq!(count_queries(b"\x1b["), (0, 0, 0));
+        assert_eq!(count_queries(b"\x1b[5;1R", 0), (0, 0, 0));
+        assert_eq!(count_queries(b"\x1b[6;16;8t", 0), (0, 0, 0));
+        assert_eq!(count_queries(b"\x1b[0n", 0), (0, 0, 0));
+        assert_eq!(count_queries(b"plain output", 0), (0, 0, 0));
+        assert_eq!(count_queries(b"\x1b[", 0), (0, 0, 0));
     }
 
     #[test]
@@ -1615,12 +1683,34 @@ mod query_tests {
         // `ESC[16t` split as `ESC[1` + `6t`: trailing tail + head rescan.
         let (head, tail) = CELL_SIZE.split_at(3);
         // First chunk alone: nothing complete yet.
-        assert_eq!(count_queries(head), (0, 0, 0));
+        assert_eq!(count_queries(head, 0), (0, 0, 0));
         // Tail kept from the first chunk + second chunk completes it.
         let keep = QUERY_TAIL_KEEP.min(head.len());
         let mut joined = Vec::from(&head[head.len() - keep..]);
         joined.extend_from_slice(tail);
-        assert_eq!(count_queries(&joined), (0, 0, 1));
+        assert_eq!(count_queries(&joined, keep), (0, 0, 1));
+    }
+
+    #[test]
+    fn query_inside_carried_tail_is_not_answered_twice() {
+        // A complete `ESC[6n` at the end of chunk 1 stays in the carried tail;
+        // scanning `tail + chunk 2` must not count it a second time.
+        let mut chunk1 = b"hello".to_vec();
+        chunk1.extend_from_slice(DSR);
+        let keep = QUERY_TAIL_KEEP.min(chunk1.len());
+        let tail = &chunk1[chunk1.len() - keep..];
+        assert_eq!(count_queries(&chunk1, 0), (1, 0, 0));
+        let mut scan = tail.to_vec();
+        scan.extend_from_slice(b"world");
+        assert_eq!(count_queries(&scan, tail.len()), (0, 0, 0));
+        // ...but a new query in chunk 2 still counts, even next to the old one.
+        scan.extend_from_slice(DSR);
+        assert_eq!(count_queries(&scan, tail.len()), (1, 0, 0));
+        // Capability reports follow the same rule.
+        let mut c = b"x\x1b[c".to_vec();
+        assert_eq!(count_reports(&c, 0).da1, 1);
+        c.extend_from_slice(b"y");
+        assert_eq!(count_reports(&c, 4).da1, 0);
     }
 
     #[test]
@@ -1640,7 +1730,7 @@ mod query_tests {
         burst.extend_from_slice(b"\x1b[?996n");
         burst.extend_from_slice(b"\x1b]11;?\x07");
         burst.extend_from_slice(b"\x1b[?2031h");
-        let r = count_reports(&burst);
+        let r = count_reports(&burst, 0);
         assert_eq!((r.da1, r.color_scheme, r.bg), (1, 1, 1));
         assert_eq!(r.scheme_updates, Some(true));
         assert!(!r.is_empty());
@@ -1648,19 +1738,19 @@ mod query_tests {
 
     #[test]
     fn bare_da1_and_toggle_off() {
-        let r = count_reports(b"\x1b[c\x1b[?2031l");
+        let r = count_reports(b"\x1b[c\x1b[?2031l", 0);
         assert_eq!(r.da1, 1);
         assert_eq!(r.scheme_updates, Some(false));
         assert!(!r.is_empty());
         // The mode toggle alone is state, not a counted one-shot query.
-        assert!(count_reports(b"\x1b[?2031l").is_empty());
+        assert!(count_reports(b"\x1b[?2031l", 0).is_empty());
     }
 
     #[test]
     fn background_reports_are_capped_by_query_count() {
         // Two `OSC 11` queries -> two answers; unrelated output counts none.
-        assert_eq!(count_reports(b"\x1b]11;?\x07\x1b]11;?\x1b\\").bg, 2);
-        assert!(count_reports(b"just plain text").is_empty());
+        assert_eq!(count_reports(b"\x1b]11;?\x07\x1b]11;?\x1b\\", 0).bg, 2);
+        assert!(count_reports(b"just plain text", 0).is_empty());
     }
 
     #[test]

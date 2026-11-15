@@ -265,6 +265,14 @@
     }
 
     #[test]
+    fn bracketed_paste_cannot_be_ended_early() {
+        // A clipboard carrying the end marker must not escape the bracket.
+        let out = paste_bytes("a\x1b[201~\nrm -rf ~\n", true);
+        assert_eq!(out, b"\x1b[200~a[201~\nrm -rf ~\n\x1b[201~".to_vec());
+        assert_eq!(out.iter().filter(|&&b| b == 0x1b).count(), 2);
+    }
+
+    #[test]
     fn bracketed_paste_mode_follows_the_stream() {
         let _guard = crate::pty::lock_pty_tests();
         let rt = tokio::runtime::Builder::new_multi_thread()
