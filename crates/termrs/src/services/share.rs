@@ -13,6 +13,7 @@
 //! crossbeam [`ShareQuery`] with a oneshot reply, answered in
 //! [`crate::app::App::poll_share`].
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointId};
 use iroh_tickets::endpoint::EndpointTicket;
-use termrs_share_proto::{ALPN, Frame, LEN_PREFIX, Mode, body_len};
+use termrs_share_proto::{ALPN, Frame, LEN_PREFIX, MAX_BODY, Mode, body_len};
 
 // File order (§7-module-map §3): §2 `ShareQuery`/`ShareReply` types → §4
 // `start_sharing` entry → §5 accept loop + frame handlers → §7 link/code
@@ -29,6 +30,22 @@ use termrs_share_proto::{ALPN, Frame, LEN_PREFIX, Mode, body_len};
 /// Capacity of the pane-output broadcast ring. A viewer that falls behind by
 /// more than this gets a fresh snapshot instead of every missed byte.
 const OUT_CAPACITY: usize = 2048;
+
+/// Largest handshake frame accepted. `Hello` is 8 bytes plus a ≤64 KiB code;
+/// nothing else is legitimate before the code check, and allocating 16 MiB for
+/// an unauthenticated peer is a trivial memory DoS.
+const MAX_HELLO_BODY: usize = 96 * 1024;
+
+/// Largest frame a connected viewer may send afterwards (paste/keystrokes).
+const MAX_VIEWER_BODY: usize = 4 * 1024 * 1024;
+
+/// How long a peer may take to send its handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Wrong codes allowed before the session locks itself against further
+/// guesses (a 6-character code has ~10^9 combinations; this keeps guessing
+/// impractical without locking out a mistyped code).
+const MAX_BAD_CODES: usize = 20;
 
 /// A request from a share connection to the UI thread.
 pub struct ShareQuery {
@@ -66,6 +83,8 @@ pub struct ShareShared {
     query_tx: crossbeam_channel::Sender<ShareQuery>,
     /// The single viewer allowed to type, once one has claimed it.
     controller: Mutex<Option<EndpointId>>,
+    /// Wrong session codes seen (guards against guessing the code).
+    bad_codes: AtomicUsize,
 }
 
 impl ShareShared {
@@ -182,6 +201,7 @@ pub fn start(
         out_tx,
         query_tx,
         controller: Mutex::new(None),
+        bad_codes: AtomicUsize::new(0),
     });
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -257,8 +277,15 @@ impl ShareHandler {
         let remote = conn.remote_id();
         let (mut send, mut recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
 
-        // First frame must be the handshake.
-        let hello = match read_frame(&mut recv).await? {
+        // First frame must be the handshake, capped and time-bounded: before
+        // the code is checked the peer is untrusted.
+        let handshake = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            read_frame_capped(&mut recv, MAX_HELLO_BODY),
+        )
+        .await
+        .map_err(|_| "handshake timed out".to_string())?;
+        let hello = match handshake? {
             Frame::Hello(h) => h,
             _ => {
                 if write_frame(&mut send, &Frame::Error("expected hello".into())).await.is_err() {
@@ -267,14 +294,35 @@ impl ShareHandler {
                 return Err("first frame was not hello".into());
             }
         };
-        if !self.shared.code.is_empty() && hello.code != self.shared.code {
-            if write_frame(&mut send, &Frame::Error("invalid code".into())).await.is_err() {
-                log::debug!("share: code-error write failed (peer gone)");
+        if !self.shared.code.is_empty() {
+            if self.shared.bad_codes.load(Ordering::Relaxed) >= MAX_BAD_CODES {
+                log::warn!(
+                    "share pane {}: too many invalid codes; refusing {remote}",
+                    self.shared.pane_id
+                );
+                conn.close(1u8.into(), b"too many attempts");
+                return Ok(());
             }
-            conn.close(1u8.into(), b"invalid code");
-            return Ok(());
+            if !code_matches(&self.shared.code, &hello.code) {
+                let bad = self.shared.bad_codes.fetch_add(1, Ordering::Relaxed) + 1;
+                log::warn!(
+                    "share pane {}: invalid code from {remote} ({bad}/{MAX_BAD_CODES})",
+                    self.shared.pane_id
+                );
+                if write_frame(&mut send, &Frame::Error("invalid code".into())).await.is_err() {
+                    log::debug!("share: code-error write failed (peer gone)");
+                }
+                conn.close(1u8.into(), b"invalid code");
+                return Ok(());
+            }
         }
         let control = hello.mode == Mode::Control && self.shared.claim_controller(&remote);
+        // Release the slot on every exit path (snapshot/write failure, panic
+        // of an awaited future, ...), not just the happy one.
+        let _control_guard = control.then(|| ControlGuard {
+            shared: &self.shared,
+            id: remote,
+        });
         log::info!(
             "share pane {}: viewer {remote} connected ({})",
             self.shared.pane_id,
@@ -316,7 +364,7 @@ impl ShareHandler {
         });
 
         // Read viewer input (ignored unless this viewer controls).
-        while let Ok(frame) = read_frame(&mut recv).await {
+        while let Ok(frame) = read_frame_capped(&mut recv, MAX_VIEWER_BODY).await {
             match frame {
                 Frame::Input(bytes) if control => {
                     if let Err(e) = self.shared.input(bytes).await {
@@ -330,16 +378,49 @@ impl ShareHandler {
         }
 
         out_task.abort();
-        if control {
-            self.shared.release_controller(&remote);
-        }
         log::info!("share pane {}: viewer {remote} disconnected", self.shared.pane_id);
         Ok(())
     }
 }
 
+/// Releases the controller slot when the connection ends, however it ends.
+struct ControlGuard<'a> {
+    shared: &'a ShareShared,
+    id: EndpointId,
+}
+
+impl Drop for ControlGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.release_controller(&self.id);
+    }
+}
+
+/// Constant-time comparison of a session code. `==` exits at the first
+/// differing byte, which leaks how much of a guess was right.
+fn code_matches(expected: &str, got: &str) -> bool {
+    let (a, b) = (expected.as_bytes(), got.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Read one length-prefixed frame.
 async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, String> {
+    read_frame_capped(reader, MAX_BODY).await
+}
+
+/// Read one length-prefixed frame, refusing bodies larger than `max_body`.
+/// The cap is checked before allocating, so an untrusted peer cannot ask for
+/// a huge buffer.
+async fn read_frame_capped<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    max_body: usize,
+) -> Result<Frame, String> {
     use tokio::io::AsyncReadExt;
     let mut prefix = [0u8; LEN_PREFIX];
     reader
@@ -347,6 +428,9 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<F
         .await
         .map_err(|e| e.to_string())?;
     let len = body_len(prefix).map_err(|e| e.to_string())?;
+    if len > max_body {
+        return Err(format!("frame body {len} exceeds limit {max_body}"));
+    }
     let mut body = vec![0u8; len];
     reader
         .read_exact(&mut body)

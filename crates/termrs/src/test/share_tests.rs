@@ -22,6 +22,7 @@
             out_tx,
             query_tx,
             controller: Mutex::new(None),
+            bad_codes: AtomicUsize::new(0),
         }
     }
 
@@ -53,6 +54,35 @@
             "https://x/##ticket=TICKET&code=AB12"
         );
         assert_eq!(build_link("", "TICKET", "AB12"), "TICKET");
+    }
+
+    /// The session code is compared exactly (not by prefix) and without an
+    /// early exit on the first differing byte.
+    #[test]
+    fn session_code_must_match_exactly() {
+        assert!(code_matches("AB12", "AB12"));
+        assert!(!code_matches("AB12", "AB13"));
+        assert!(!code_matches("AB12", "AB1"));
+        assert!(!code_matches("AB12", "AB123"));
+        assert!(!code_matches("AB12", ""));
+        assert!(!code_matches("", "AB12"));
+    }
+
+    /// A peer claiming a huge body is refused before the buffer is allocated,
+    /// and a zero-length frame is an error rather than an index panic.
+    #[test]
+    fn oversized_and_empty_frames_are_refused() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut huge: &[u8] = &[0, 0, 1, 0]; // body_len = 256
+        let err = rt
+            .block_on(read_frame_capped(&mut huge, 10))
+            .expect_err("body over the cap");
+        assert!(err.contains("exceeds limit"), "err: {err}");
+        let mut empty: &[u8] = &[0, 0, 0, 0];
+        assert!(rt.block_on(read_frame_capped(&mut empty, 10)).is_err());
     }
 
     /// Real iroh round-trip: a client dials the ticket, gets the snapshot and
