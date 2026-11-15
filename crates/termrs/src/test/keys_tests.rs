@@ -169,6 +169,27 @@
 
     /// F-keys use the xterm sequences, not `ESC [ <n> ~` (which is
     /// Home/Insert/Delete/End/PageUp/PageDown for small n).
+    /// With DECCKM (application cursor keys) on, unmodified cursor keys use
+    /// SS3 — vim, less and fzf set it and misread `ESC [` arrows otherwise.
+    #[test]
+    fn application_cursor_mode_uses_ss3() {
+        let none = Mods::empty();
+        let up = press(Key::Up, none);
+        assert_eq!(to_bytes_in_mode(&up, true), b"\x1bOA".to_vec());
+        assert_eq!(to_bytes_in_mode(&up, false), b"\x1b[A".to_vec());
+        assert_eq!(to_bytes_in_mode(&press(Key::Left, none), true), b"\x1bOD".to_vec());
+        assert_eq!(to_bytes_in_mode(&press(Key::Home, none), true), b"\x1bOH".to_vec());
+        assert_eq!(to_bytes_in_mode(&press(Key::End, none), true), b"\x1bOF".to_vec());
+        // Modified cursor keys keep the CSI form in both modes.
+        let ctrl_up = press(Key::Up, Mods::CONTROL);
+        assert_eq!(to_bytes_in_mode(&ctrl_up, true), b"\x1b[1;5A".to_vec());
+        // Unrelated keys are unaffected.
+        assert_eq!(
+            to_bytes_in_mode(&press(Key::PageUp, none), true),
+            to_bytes(&press(Key::PageUp, none))
+        );
+    }
+
     #[test]
     fn function_keys_use_xterm_encoding() {
         let f = |n, mods| to_bytes(&press(Key::F(n), mods));
@@ -364,3 +385,4 @@
         assert_eq!(params[2], "16", "Ctrl+P must send UnicodeChar 0x10");
         assert_eq!(params[4], "8", "Ctrl state bit set");
     }
+

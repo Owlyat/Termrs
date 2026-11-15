@@ -27,6 +27,24 @@ pub const MAX_LINE: usize = 500;
 /// Per-fetch network budget.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Largest response body accepted. A text sheet is a few KiB; ureq's default
+/// `into_string` would happily buffer up to 10 MiB from the remote server.
+const MAX_RESPONSE_BYTES: u64 = 512 * 1024;
+
+/// Read `reader` as UTF-8, refusing anything over `max` bytes.
+fn read_capped<R: std::io::Read>(reader: R, max: u64) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader
+        .take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cheat.sh: read failed: {e}"))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("cheat.sh: response is larger than {max} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("cheat.sh: response is not UTF-8: {e}"))
+}
+
 /// One parsed cheat-sheet row, ready to save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheatEntry {
@@ -61,10 +79,7 @@ pub fn fetch_topic(topic: &str) -> Result<String, String> {
             }
             ureq::Error::Transport(t) => format!("cheat.sh unreachable: {t}"),
         })
-        .and_then(|r| {
-            r.into_string()
-                .map_err(|e| format!("cheat.sh: read failed: {e}"))
-        })?;
+        .and_then(|r| read_capped(r.into_reader(), MAX_RESPONSE_BYTES))?;
     if text.trim().is_empty() {
         return Err(format!("cheat.sh: empty sheet for {topic:?}"));
     }
@@ -78,8 +93,7 @@ pub fn fetch_topic(topic: &str) -> Result<String, String> {
 
 /// True when a response body looks like the cheat.sh HTML frontend rather
 /// than a text sheet (doctype or root tag near the start).
-fn is_html_body(text: &str) -> bool {
-    text.chars()
+fn is_html_body(text: &str) -> bool {    text.chars()
         .take(2048)
         .collect::<String>()
         .to_ascii_lowercase()

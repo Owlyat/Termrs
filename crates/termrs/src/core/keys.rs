@@ -291,6 +291,27 @@ fn encode_function_key(n: u8, mods: Mods, out: &mut Vec<u8>) {
     }
 }
 
+/// Encode a press for the child, honouring the screen's DECCKM state.
+///
+/// With application cursor keys enabled (`ESC [ ? 1 h`, what vim/less/fzf
+/// send on startup) an *unmodified* cursor key is `ESC O <final>`, not
+/// `ESC [ <final>`. Modifiers keep the CSI form in both modes.
+pub fn to_bytes_in_mode(press: &KeyPress, application_cursor: bool) -> Vec<u8> {
+    if application_cursor && modifier_param(press.mods) == 1 {
+        let final_byte = match press.key {
+            Key::Up => b'A',
+            Key::Down => b'B',
+            Key::Right => b'C',
+            Key::Left => b'D',
+            Key::Home => b'H',
+            Key::End => b'F',
+            _ => return to_bytes(press),
+        };
+        return vec![0x1b, b'O', final_byte];
+    }
+    to_bytes(press)
+}
+
 /// xterm modifier parameter: 1 + shift*1 + alt*2 + ctrl*4 + super*8.
 fn modifier_param(m: Mods) -> u8 {
     let mut n = 1u8;

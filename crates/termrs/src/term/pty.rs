@@ -13,7 +13,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, bounded};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::keys::{KeyKind, KeyPress, to_bytes};
+use crate::keys::{KeyKind, KeyPress, to_bytes_in_mode};
 
 // §1 Tunables (all spawn/size/query behavior knobs live here, top of file).
 
@@ -513,13 +513,14 @@ impl Pane {
         self.last_out = now;
         self.parse_cwd(text);
         for dir in osc7 {
-            if dir.is_dir() {
+            if is_local_path(dir) && dir.is_dir() {
                 self.cwd = dir.clone();
                 self.cwd_seq = self.cwd_seq.wrapping_add(1);
             }
         }
         for line in text.lines() {
             if let Some(dir) = cwd_from_prompt_line(line)
+                && is_local_path(&dir)
                 && dir.is_dir() {
                     self.cwd = dir;
                     self.cwd_seq = self.cwd_seq.wrapping_add(1);
@@ -897,7 +898,7 @@ impl Pane {
                     if press.kind != KeyKind::Release
                         && press.text.as_deref().is_some_and(|t| !t.is_empty())
                     {
-                        self.write(&to_bytes(press));
+                        self.write(&to_bytes_in_mode(press, self.parser.screen().application_cursor()));
                     }
                     return;
                 }
@@ -937,7 +938,7 @@ impl Pane {
             }
         }
         if press.kind != KeyKind::Release {
-            self.write(&to_bytes(press));
+            self.write(&to_bytes_in_mode(press, self.parser.screen().application_cursor()));
         }
     }
 
@@ -1488,6 +1489,31 @@ fn char_tail(s: &str, keep: usize) -> String {
     s[idx..].to_string()
 }
 
+/// Whether `path` names a local filesystem location.
+///
+/// The tracked cwd comes from *program output* (OSC 7, a prompt-looking
+/// line). Checking `is_dir()` on a UNC path (`\\host\share`) makes Windows
+/// open SMB to a host the output names — leaking the user's NTLM hash to an
+/// attacker who can print text in the pane, and blocking the UI thread for
+/// seconds. Such paths are never followed for cwd tracking.
+fn is_local_path(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        match path.components().next() {
+            Some(Component::Prefix(p)) => {
+                !matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+            }
+            _ => true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // POSIX `//host/path` is the SMB-looking form.
+        !path.to_string_lossy().starts_with("//")
+    }
+}
+
 /// Directory shown by a trailing cmd/PowerShell prompt on `line`, if any.
 ///
 /// Matches a drive (`C:\dir>`, also glued like `outputC:\dir>`) or UNC
@@ -1796,9 +1822,25 @@ mod yank_tests {
         assert_eq!(super::char_floor(s, 0), 0);
     }
 
+    /// Prompt output naming a network share must not be probed with `is_dir`
+    /// (that opens SMB to the named host and leaks the user's credentials).
     #[test]
-    fn detects_shell_flavour() {
-        use super::{ShellKind, detect_shell};
+    fn network_paths_are_not_probed() {
+        use super::is_local_path;
+        assert!(is_local_path(std::path::Path::new("/home/u")));
+        if cfg!(windows) {
+            assert!(is_local_path(std::path::Path::new(r"F:\work")));
+            assert!(is_local_path(std::path::Path::new(r"C:\work")));
+            assert!(!is_local_path(std::path::Path::new(r"\\srv\share")));
+            assert!(!is_local_path(std::path::Path::new(r"\\?\UNC\srv\share")));
+        } else {
+            assert!(is_local_path(std::path::Path::new("/tmp")));
+            assert!(!is_local_path(std::path::Path::new("//srv/share")));
+        }
+    }
+
+    #[test]
+    fn detects_shell_flavour() {        use super::{ShellKind, detect_shell};
         assert_eq!(detect_shell("C:\\Windows\\System32\\cmd.exe"), ShellKind::Cmd);
         assert_eq!(detect_shell("pwsh"), ShellKind::PowerShell);
         assert_eq!(detect_shell("/bin/bash"), ShellKind::Posix);

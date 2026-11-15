@@ -159,6 +159,21 @@
         assert_eq!(fresh[0].command, "tar -xvf {f}");
     }
 
+    /// A remote server cannot make us buffer more than the cap.
+    #[test]
+    fn response_body_is_capped() {
+        let big = vec![b'x'; 2048];
+        let err = read_capped(std::io::Cursor::new(big), 1024).expect_err("over cap");
+        assert!(err.contains("larger than"), "err: {err}");
+        let ok = read_capped(std::io::Cursor::new(b"# tar\n"), 1024).expect("small body");
+        assert_eq!(ok, "# tar\n");
+        // Exactly at the cap is fine (the cap is a maximum, not exclusive).
+        let at = vec![b'y'; 1024];
+        assert_eq!(read_capped(std::io::Cursor::new(at), 1024).expect("at cap").len(), 1024);
+        // Invalid UTF-8 is reported, not lossily imported.
+        assert!(read_capped(std::io::Cursor::new(vec![0xff, 0xfe]), 1024).is_err());
+    }
+
     /// Live fetch (needs network): run explicitly, never in the suite.
     /// Proves text mode (HTML bodies are rejected) and multi-source parse.
     #[test]
@@ -184,3 +199,4 @@
             "section headers imported: {entries:?}"
         );
     }
+
