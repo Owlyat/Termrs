@@ -151,6 +151,43 @@
         assert!(b.mods.contains(Mods::CONTROL));
     }
 
+    /// The letter `f` is a key like any other; only `f<digits>` is a
+    /// function key.
+    #[test]
+    fn letter_f_binds_and_function_keys_parse() {
+        assert_eq!(parse("ctrl+f").unwrap().key, Key::Char('f'));
+        assert_eq!(parse("alt+shift+f").unwrap().key, Key::Char('f'));
+        assert_eq!(parse_key("f1"), Some(Key::F(1)));
+        assert_eq!(parse_key("f12"), Some(Key::F(12)));
+        assert_eq!(parse_key("f24"), Some(Key::F(24)));
+        assert_eq!(parse_key("f0"), None);
+        assert_eq!(parse_key("f25"), None);
+        assert_eq!(parse_key("f1x"), None);
+        assert_eq!(parse_key("foo"), None);
+        assert!(matches(&press(Key::Char('f'), Mods::CONTROL), "ctrl+f"));
+    }
+
+    /// F-keys use the xterm sequences, not `ESC [ <n> ~` (which is
+    /// Home/Insert/Delete/End/PageUp/PageDown for small n).
+    #[test]
+    fn function_keys_use_xterm_encoding() {
+        let f = |n, mods| to_bytes(&press(Key::F(n), mods));
+        let none = Mods::empty();
+        assert_eq!(f(1, none), b"\x1bOP".to_vec());
+        assert_eq!(f(4, none), b"\x1bOS".to_vec());
+        assert_eq!(f(5, none), b"\x1b[15~".to_vec());
+        assert_eq!(f(6, none), b"\x1b[17~".to_vec());
+        assert_eq!(f(10, none), b"\x1b[21~".to_vec());
+        assert_eq!(f(11, none), b"\x1b[23~".to_vec());
+        assert_eq!(f(12, none), b"\x1b[24~".to_vec());
+        assert_eq!(f(20, none), b"\x1b[34~".to_vec());
+        // Modifiers: shift+F1 = CSI 1;2 P, ctrl+F5 = CSI 15;5 ~.
+        assert_eq!(f(1, Mods::SHIFT), b"\x1b[1;2P".to_vec());
+        assert_eq!(f(5, Mods::CONTROL), b"\x1b[15;5~".to_vec());
+        // Never another key's sequence.
+        assert!(f(24, none).is_empty());
+    }
+
     #[test]
     fn ctrl_binding_ignores_case() {
         assert!(matches(

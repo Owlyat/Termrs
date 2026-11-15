@@ -162,7 +162,14 @@ fn parse_key(key: &str) -> Option<Key> {
         "pagedown" | "pgdn" => Some(Key::PageDown),
         "insert" | "ins" => Some(Key::Insert),
         "delete" | "del" => Some(Key::Delete),
-        s if s.starts_with('f') => s[1..].parse::<u8>().ok().map(Key::F),
+        // `f1`..`f24`; a bare `f` is the letter (it used to hit this arm and
+        // fail to parse, so `ctrl+f` bindings silently never worked).
+        s if s.len() > 1
+            && s.starts_with('f')
+            && s[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            s[1..].parse::<u8>().ok().filter(|n| (1..=24).contains(n)).map(Key::F)
+        }
         s if s.chars().count() == 1 => s.chars().next().map(Key::Char),
         _ => None,
     }
@@ -245,7 +252,7 @@ pub fn to_bytes(press: &KeyPress) -> Vec<u8> {
         Key::PageDown => csi_tilde(6, press.mods, &mut out),
         Key::Insert => csi_tilde(2, press.mods, &mut out),
         Key::Delete => csi_tilde(3, press.mods, &mut out),
-        Key::F(n) => out.extend_from_slice(format!("\x1b[{n}~").as_bytes()),
+        Key::F(n) => encode_function_key(n, press.mods, &mut out),
         Key::Char(c) => {
             if alt {
                 out.push(0x1b);
@@ -260,6 +267,28 @@ pub fn to_bytes(press: &KeyPress) -> Vec<u8> {
         }
     }
     out
+}
+
+/// xterm function-key encoding. F1-F4 are `SS3 P..S` (`CSI 1 ; <mod> P..S`
+/// with modifiers); F5-F20 are `CSI <code> ~` with the historic gaps in the
+/// code sequence (there is no 16, 22, 27 or 30). `ESC [ <n> ~` with the raw key
+/// number is *not* F<n>: it is Home/Insert/Delete/End/PageUp/PageDown.
+fn encode_function_key(n: u8, mods: Mods, out: &mut Vec<u8>) {
+    const TILDE_CODES: [u8; 16] = [15, 17, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 31, 32, 33, 34];
+    match n {
+        1..=4 => {
+            let final_byte = b'P' + (n - 1);
+            if modifier_param(mods) == 1 {
+                out.extend_from_slice(&[0x1b, b'O', final_byte]);
+            } else {
+                csi(final_byte, mods, out);
+            }
+        }
+        5..=20 => csi_tilde(TILDE_CODES[usize::from(n - 5)], mods, out),
+        // F21-F24 have no widely agreed encoding; send nothing rather than
+        // another key's sequence.
+        _ => {}
+    }
 }
 
 /// xterm modifier parameter: 1 + shift*1 + alt*2 + ctrl*4 + super*8.
