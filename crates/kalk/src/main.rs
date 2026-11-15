@@ -22,6 +22,10 @@
 
 use std::io::{self, BufRead, IsTerminal};
 
+/// Recursion limit for boolean nesting (`!`, `&&`, `||`, parens). A line of
+/// 100 000 `!` characters used to overflow the stack and abort.
+const MAX_DEPTH: usize = 128;
+
 /// Shell-style truth: 0 (true) vs non-zero (false).
 /// `Bool(true)` prints as `0`, `Bool(false)` as `1`.
 enum EvalVal {
@@ -158,6 +162,14 @@ fn apply_cmp(op: &str, a: f64, b: f64) -> bool {
 
 /// Recursive eval: logic/comparison here, pure arithmetic via meval.
 fn eval_inner(expr: &str) -> Result<EvalVal, String> {
+    eval_inner_at(expr, 0)
+}
+
+/// Depth-limited worker for [`eval_inner`].
+fn eval_inner_at(expr: &str, depth: usize) -> Result<EvalVal, String> {
+    if depth > MAX_DEPTH {
+        return Err("expression too deeply nested".to_string());
+    }
     let expr = expr.trim();
     if expr.is_empty() {
         return Err("empty expression".to_string());
@@ -165,20 +177,20 @@ fn eval_inner(expr: &str) -> Result<EvalVal, String> {
 
     // `||` (lowest precedence).
     if let Some(idx) = find_top_level(expr, "||") {
-        let l = eval_inner(&expr[..idx])?;
-        let r = eval_inner(&expr[idx + 2..])?;
+        let l = eval_inner_at(&expr[..idx], depth + 1)?;
+        let r = eval_inner_at(&expr[idx + 2..], depth + 1)?;
         return Ok(EvalVal::Bool(l.is_true() || r.is_true()));
     }
     // `&&`.
     if let Some(idx) = find_top_level(expr, "&&") {
-        let l = eval_inner(&expr[..idx])?;
-        let r = eval_inner(&expr[idx + 2..])?;
+        let l = eval_inner_at(&expr[..idx], depth + 1)?;
+        let r = eval_inner_at(&expr[idx + 2..], depth + 1)?;
         return Ok(EvalVal::Bool(l.is_true() && r.is_true()));
     }
     // Prefix `!` (logical NOT). Postfix `!` (factorial like `5!`)
     // does not start with `!`, so it still reaches meval untouched.
     if let Some(rest) = expr.strip_prefix('!') {
-        let inner = eval_inner(rest)?;
+        let inner = eval_inner_at(rest, depth + 1)?;
         return Ok(EvalVal::Bool(!inner.is_true()));
     }
 
@@ -190,11 +202,11 @@ fn eval_inner(expr: &str) -> Result<EvalVal, String> {
         let mut prev = 0usize;
         for (start, len) in &ops {
             op_strs.push(&expr[*start..*start + *len]);
-            let part = eval_inner(&expr[prev..*start])?;
+            let part = eval_inner_at(&expr[prev..*start], depth + 1)?;
             nums.push(part.as_number());
             prev = *start + *len;
         }
-        let last = eval_inner(&expr[prev..])?;
+        let last = eval_inner_at(&expr[prev..], depth + 1)?;
         nums.push(last.as_number());
         let mut acc = nums[0];
         for (k, op) in op_strs.iter().enumerate() {
@@ -218,7 +230,7 @@ fn eval_inner(expr: &str) -> Result<EvalVal, String> {
         // Fast path: if the whole expr parses as arithmetic, use it.
         match meval::eval_str(expr) {
             Ok(v) => return Ok(EvalVal::Number(v)),
-            Err(_) => return eval_inner(inner),
+            Err(_) => return eval_inner_at(inner, depth + 1),
         }
     }
 
@@ -424,5 +436,16 @@ mod tests {
     #[test]
     fn invalid_is_error() {
         assert!(eval_expr("1+").unwrap().is_err());
+    }
+
+    /// A huge run of `!` used to recurse until the stack overflowed (abort).
+    #[test]
+    fn deeply_nested_is_an_error_not_a_crash() {
+        let deep = "!".repeat(10_000);
+        assert!(eval_expr(&deep).unwrap().is_err());
+        let parens = format!("{}0{}", "(".repeat(5_000), ")".repeat(5_000));
+        assert!(eval_expr(&parens).is_some(), "must evaluate or error, not crash");
+        // Normal nesting still evaluates.
+        assert_eq!(eval_expr("!(!0)").unwrap().unwrap(), ("0".to_string(), 0));
     }
 }

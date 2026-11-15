@@ -23,6 +23,24 @@ use std::os::windows::process::CommandExt;
 use rayon::prelude::*;
 
 use crate::cli;
+
+/// A shell that can run one command line on this platform. `cmd` only exists
+/// on Windows; the Unix build used to spawn it anyway and fail on every
+/// command source or condition.
+pub(crate) fn shell_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.raw_arg("/C").raw_arg(command);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    }
+}
 use crate::source;
 use crate::substitute;
 
@@ -190,13 +208,7 @@ fn capture_command(command: &str) -> Result<Captured, String> {
         return Ok(Captured { stdout, stderr });
     }
 
-    let mut child = Command::new("cmd");
-    #[cfg(windows)]
-    child.raw_arg("/C").raw_arg(command);
-    #[cfg(not(windows))]
-    child.arg("/C").arg(command);
-
-    let output = child
+    let output = shell_command(command)
         .output()
         .map_err(|e| format!("failed to run '{command}': {e}"))?;
 
@@ -231,13 +243,7 @@ fn run_condition(condition: &str) -> Result<bool, String> {
         return Ok(true);
     }
 
-    let mut child = Command::new("cmd");
-    #[cfg(windows)]
-    child.raw_arg("/C").raw_arg(condition);
-    #[cfg(not(windows))]
-    child.arg("/C").arg(condition);
-
-    let output = child
+    let output = shell_command(condition)
         .output()
         .map_err(|e| format!("failed to run '{condition}': {e}"))?;
     if output.status.success() {
