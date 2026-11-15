@@ -3,8 +3,9 @@
 //! Protocol: JSON request line -> JSON response line.
 //! Commands: `split-pane` (split focused pane, run command), `list` (pane status).
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,14 @@ use serde::{Deserialize, Serialize};
 // File order (§7-module-map §3): §2 `Request`/`Response` types → §4
 // `start_server`/`send_request` entries → §5 connection handlers → §7
 // socket-path helpers.
+
+/// Largest request line a client may send. Requests are a command name and a
+/// few arguments; an unbounded `read_line` let any local process grow a
+/// handler thread's buffer without limit.
+const MAX_REQUEST_LINE: u64 = 1024 * 1024;
+
+/// How long a handler waits for the UI thread to answer.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Request from an external CLI client.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -47,6 +56,11 @@ pub struct PaneInfo {
     pub cwd: String,
 }
 
+/// Failure reply carrying `message`.
+fn error_response(message: String) -> Response {
+    Response { ok: false, pane_id: None, panes: None, error: Some(message) }
+}
+
 /// Serialize a response line. Our shapes are string-only (serialization is
 /// infallible in practice), but a failure must log and skip the write —
 /// never abort the server thread.
@@ -67,10 +81,17 @@ pub enum IpcCommand {
     ListPanes,
 }
 
+/// One client call: the command plus the channel its answer goes back on.
+/// A reply channel per call (rather than one shared channel) means two
+/// clients talking at once can never receive each other's response.
+pub struct IpcCall {
+    pub cmd: IpcCommand,
+    pub reply: Sender<Response>,
+}
+
 /// Handle returned by the IPC server (held by the app).
 pub struct IpcServer {
-    pub cmd_rx: Receiver<IpcCommand>,
-    pub resp_tx: Sender<Response>,
+    pub call_rx: Receiver<IpcCall>,
 }
 
 /// Environment variable pointing a client at the running instance's endpoint.
@@ -78,8 +99,10 @@ pub struct IpcServer {
 pub const IPC_ENV: &str = "TERMRS_IPC";
 
 /// Wrapper to make Windows pipe handles `Send`.
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 struct SendHandle(usize);
+#[cfg(windows)]
 unsafe impl Send for SendHandle {}
 
 /// Get the IPC pipe/socket path for this process.
@@ -185,11 +208,49 @@ fn endpoint_candidates() -> Vec<Endpoint> {
     candidates
 }
 
-/// Start the IPC server on a background thread. Returns the command receiver
-/// and response sender for the app to use.
+/// Hand one command to the app and wait (bounded) for its answer.
+fn dispatch(cmd: IpcCommand, call_tx: &Sender<IpcCall>) -> Response {
+    let (reply, reply_rx) = crossbeam_channel::bounded::<Response>(1);
+    if call_tx.send(IpcCall { cmd, reply }).is_err() {
+        return error_response("termrs is shutting down".into());
+    }
+    reply_rx
+        .recv_timeout(REPLY_TIMEOUT)
+        .unwrap_or_else(|_| error_response("termrs did not answer in time".into()))
+}
+
+/// Serve one client: read a request line, run it, write one response line.
+/// Shared by the Windows pipe and Unix socket listeners.
+fn serve_connection<S: Read + Write>(stream: &mut S, call_tx: &Sender<IpcCall>) {
+    let mut line = String::new();
+    {
+        // Borrowed, length-capped reader: read-ahead stays inside `stream`'s
+        // ownership (the client sends its whole line before reading a reply).
+        let mut reader = BufReader::new((&mut *stream).take(MAX_REQUEST_LINE));
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+    let resp = match serde_json::from_str::<Request>(&line) {
+        Err(e) => error_response(format!("bad request: {e}")),
+        Ok(req) => match req.cmd.as_str() {
+            "split-pane" => dispatch(IpcCommand::SplitPane { args: req.args, dir: req.dir }, call_tx),
+            "list" => dispatch(IpcCommand::ListPanes, call_tx),
+            _ => error_response(format!("unknown cmd: {}", req.cmd)),
+        },
+    };
+    if let Some(body) = json_body(&resp)
+        && let Err(e) = writeln!(stream, "{body}")
+    {
+        log::debug!("ipc: reply write failed (cli gone?): {e}");
+    }
+}
+
+/// Start the IPC server on a background thread. Returns the call receiver
+/// for the app to poll.
 pub fn start_server() -> IpcServer {
-    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<IpcCommand>();
-    let (resp_tx, resp_rx) = crossbeam_channel::unbounded::<Response>();
+    let (call_tx, call_rx) = crossbeam_channel::unbounded::<IpcCall>();
     let path = ipc_path();
     register_endpoint(&path);
 
@@ -201,7 +262,7 @@ pub fn start_server() -> IpcServer {
 
             use windows_sys::Win32::System::Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-                PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
             };
             const PIPE_ACCESS_DUPLEX: u32 = 0x00000003;
 
@@ -211,7 +272,9 @@ pub fn start_server() -> IpcServer {
                     CreateNamedPipeW(
                         pipe_name.as_ptr(),
                         PIPE_ACCESS_DUPLEX,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        // Without REJECT_REMOTE_CLIENTS the pipe is reachable
+                        // over SMB from other machines.
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                         PIPE_UNLIMITED_INSTANCES,
                         4096,
                         4096,
@@ -220,7 +283,7 @@ pub fn start_server() -> IpcServer {
                     )
                 };
                 if handle == INVALID_HANDLE_VALUE {
-                    log::error!("ipc: CreateNamedPipeW failed");
+                    log::error!("ipc: CreateNamedPipeW failed: {}", std::io::Error::last_os_error());
                     return;
                 }
                 log::info!("ipc: listening on {path:?}");
@@ -236,8 +299,7 @@ pub fn start_server() -> IpcServer {
                         continue;
                     }
                 }
-                let cmd_tx = cmd_tx.clone();
-                let resp_rx = resp_rx.clone();
+                let call_tx = call_tx.clone();
                 let handle = SendHandle(handle as usize);
                 std::thread::spawn(move || {
                     let SendHandle(handle) = handle;
@@ -248,53 +310,12 @@ pub fn start_server() -> IpcServer {
                     // would double-`CloseHandle` on thread exit.
                     let mut sock =
                         unsafe { std::fs::File::from_raw_handle(handle as *mut std::ffi::c_void) };
-                    let mut line = String::new();
-                    // Borrowed reader: read-ahead stays inside `sock`'s
-                    // ownership (request line is fully sent before any reply).
-                    let read_ok = {
-                        let mut reader = BufReader::new(&sock);
-                        reader.read_line(&mut line).is_ok()
-                    };
-                    if !read_ok {
-                        return;
-                    }
-                    let req: Request = match serde_json::from_str(&line) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let err = Response { ok: false, pane_id: None, panes: None, error: Some(format!("bad request: {e}")) };
-                            if let Some(body) = json_body(&err)
-                                && let Err(e) = writeln!(sock, "{body}")
-                            {
-                                log::debug!("ipc: reply write failed (cli gone?): {e}");
-                            }
-                            return;
-                        }
-                    };
-                    let cmd = match req.cmd.as_str() {
-                        "split-pane" => Some(IpcCommand::SplitPane { args: req.args, dir: req.dir }),
-                        "list" => Some(IpcCommand::ListPanes),
-                        _ => None,
-                    };
-                    let Some(cmd) = cmd else {
-                        let err = Response { ok: false, pane_id: None, panes: None, error: Some(format!("unknown cmd: {}", req.cmd)) };
-                        if let Some(body) = json_body(&err)
-                            && let Err(e) = writeln!(sock, "{body}")
-                        {
-                            log::debug!("ipc: reply write failed (cli gone?): {e}");
-                        }
-                        return;
-                    };
-                    if cmd_tx.send(cmd).is_err() {
-                        return;
-                    }
-                    let resp = match resp_rx.recv() {
-                        Ok(r) => r,
-                        Err(_) => return,
-                    };
-                    if let Some(body) = json_body(&resp)
-                        && let Err(e) = writeln!(sock, "{body}")
-                    {
-                        log::debug!("ipc: reply write failed (cli gone?): {e}");
+                    serve_connection(&mut sock, &call_tx);
+                    // FlushFileBuffers on a pipe waits until the client has
+                    // read what we wrote; DisconnectNamedPipe discards unread
+                    // data, so without this a slow client could lose the reply.
+                    if let Err(e) = sock.sync_all() {
+                        log::debug!("ipc: flush before disconnect failed: {e}");
                     }
                     unsafe { DisconnectNamedPipe(handle as *mut std::ffi::c_void) };
                 });
@@ -302,6 +323,8 @@ pub fn start_server() -> IpcServer {
         }
         #[cfg(not(windows))]
         {
+            use std::os::unix::fs::PermissionsExt;
+
             // Stale socket from a dead process; absence is the normal case.
             if let Err(e) = std::fs::remove_file(&path) {
                 log::debug!("ipc: no stale socket to clear: {e}");
@@ -313,59 +336,23 @@ pub fn start_server() -> IpcServer {
                     return;
                 }
             };
+            // The socket lives in a shared temp dir; connecting needs write
+            // permission, so owner-only keeps other users from driving panes.
+            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+                log::warn!("ipc: cannot restrict {path:?} to its owner: {e}");
+            }
             log::info!("ipc: listening on {path:?}");
             for stream in listener.incoming() {
                 match stream {
-                    Ok(s) => {
-                        let cmd_tx = cmd_tx.clone();
-                        let resp_rx = resp_rx.clone();
+                    Ok(mut s) => {
+                        let call_tx = call_tx.clone();
                         std::thread::spawn(move || {
-                            let mut reader = BufReader::new(s.try_clone().ok());
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).is_err() {
-                                return;
+                            // A client that connects and never sends a line
+                            // must not park this thread forever.
+                            if let Err(e) = s.set_read_timeout(Some(Duration::from_secs(10))) {
+                                log::debug!("ipc: cannot set read timeout: {e}");
                             }
-                            let req: Request = match serde_json::from_str(&line) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    let mut s = s;
-                                    let err = Response { ok: false, pane_id: None, panes: None, error: Some(format!("bad request: {e}")) };
-                                    if let Some(body) = json_body(&err)
-                                        && let Err(e) = writeln!(s, "{body}")
-                                    {
-                                        log::debug!("ipc: reply write failed (cli gone?): {e}");
-                                    }
-                                    return;
-                                }
-                            };
-                            let cmd = match req.cmd.as_str() {
-                                "split-pane" => Some(IpcCommand::SplitPane { args: req.args, dir: req.dir }),
-                                "list" => Some(IpcCommand::ListPanes),
-                                _ => None,
-                            };
-                            let Some(cmd) = cmd else {
-                                let mut s = s;
-                                let err = Response { ok: false, pane_id: None, panes: None, error: Some(format!("unknown cmd: {}", req.cmd)) };
-                                if let Some(body) = json_body(&err)
-                                    && let Err(e) = writeln!(s, "{body}")
-                                {
-                                    log::debug!("ipc: reply write failed (cli gone?): {e}");
-                                }
-                                return;
-                            };
-                            if cmd_tx.send(cmd).is_err() {
-                                return;
-                            }
-                            let resp = match resp_rx.recv() {
-                                Ok(r) => r,
-                                Err(_) => return,
-                            };
-                            let mut s = s;
-                            if let Some(body) = json_body(&resp)
-                                && let Err(e) = writeln!(s, "{body}")
-                            {
-                                log::debug!("ipc: reply write failed (cli gone?): {e}");
-                            }
+                            serve_connection(&mut s, &call_tx);
                         });
                     }
                     Err(_) => break,
@@ -374,7 +361,7 @@ pub fn start_server() -> IpcServer {
         }
     });
 
-    IpcServer { cmd_rx, resp_tx }
+    IpcServer { call_rx }
 }
 
 /// Something the client can both write a request to and read a reply from.
@@ -464,8 +451,10 @@ pub fn send_request(req: &Request) -> Result<Response, String> {
             Err(e) => {
                 log::debug!("ipc: cannot connect to {:?}: {e}", endpoint.path);
                 // Stale advertisement: drop it so later runs skip it.
-                if let Some(file) = endpoint.registry {
-                    let _ = std::fs::remove_file(file);
+                if let Some(file) = endpoint.registry
+                    && let Err(e) = std::fs::remove_file(&file)
+                {
+                    log::debug!("ipc: cannot drop stale registry file {file:?}: {e}");
                 }
                 last_err = Some(format!(
                     "cannot connect to termrs at {:?} (is termrs running?)",

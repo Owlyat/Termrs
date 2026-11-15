@@ -1768,13 +1768,10 @@ pub struct App {
     font_size: u32,
     /// Pending font-size change for the window host to apply.
     zoom_request: Option<u32>,
-    /// IPC server: commands in, responses out.
-    ipc_cmd_rx: Option<crossbeam_channel::Receiver<crate::ipc::IpcCommand>>,
-    ipc_resp_tx: Option<crossbeam_channel::Sender<crate::ipc::Response>>,
-    /// HTTP server: commands in, status/screenshot out.
+    /// IPC server: calls in; each carries its own reply channel.
+    ipc_cmd_rx: Option<crossbeam_channel::Receiver<crate::ipc::IpcCall>>,
+    /// HTTP server: commands in; queries carry their own reply channel.
     http_cmd_rx: Option<crossbeam_channel::Receiver<crate::server::ServerCommand>>,
-    http_status_tx: Option<crossbeam_channel::Sender<String>>,
-    http_screenshot_tx: Option<crossbeam_channel::Sender<Vec<u8>>>,
     /// Pane-scoped MCP servers, keyed by pane id (see `crate::mcp`).
     /// A pane's server is stopped when the pane disappears.
     mcp_servers: std::collections::HashMap<usize, crate::mcp::PaneMcp>,
@@ -1894,11 +1891,8 @@ impl App {
             wake: wake.clone(),
             font_size,
             zoom_request: None,
-            ipc_cmd_rx: ipc.as_ref().map(|s| s.cmd_rx.clone()),
-            ipc_resp_tx: ipc.map(|s| s.resp_tx),
-            http_cmd_rx: http_server.as_ref().map(|s| s.cmd_rx.clone()),
-            http_status_tx: http_server.as_ref().map(|s| s.status_tx.clone()),
-            http_screenshot_tx: http_server.map(|s| s.screenshot_tx),
+            ipc_cmd_rx: ipc.map(|s| s.call_rx),
+            http_cmd_rx: http_server.map(|s| s.cmd_rx),
             mcp_servers: std::collections::HashMap::new(),
             mcp_query_tx,
             mcp_query_rx: Some(mcp_query_rx),
@@ -2249,35 +2243,31 @@ impl App {
                 crate::server::ServerCommand::RunCommand(cmd) => {
                     self.handle_http_command(&cmd);
                 }
-                crate::server::ServerCommand::GetStatus { ansi } => {
+                crate::server::ServerCommand::GetStatus { ansi, reply } => {
                     let format = if ansi { ScreenFormat::Ansi } else { ScreenFormat::Plain };
                     let text = self.focused_screen_text(format);
-                    if let Some(tx) = &self.http_status_tx
-                        && let Err(e) = tx.send(text) {
-                            log::debug!("http: status reply dropped: {e}");
-                        }
+                    if let Err(e) = reply.send(text) {
+                        log::debug!("http: status reply dropped: {e}");
+                    }
                 }
-                crate::server::ServerCommand::GetPanes => {
+                crate::server::ServerCommand::GetPanes { reply } => {
                     let json = self.panes_json();
-                    if let Some(tx) = &self.http_status_tx
-                        && let Err(e) = tx.send(json) {
-                            log::debug!("http: panes reply dropped: {e}");
-                        }
+                    if let Err(e) = reply.send(json) {
+                        log::debug!("http: panes reply dropped: {e}");
+                    }
                 }
-                crate::server::ServerCommand::GetScreenshot => {
+                crate::server::ServerCommand::GetScreenshot { reply } => {
                     // Pixel extraction reads the pane's vt100 screen and must
                     // run here; the PNG encode is CPU-bound, so it runs on a
                     // worker thread to keep the UI responsive.
                     let img = self.screenshot_image(self.ws().focused);
-                    if let Some(tx) = self.http_screenshot_tx.clone() {
-                        let rt = self.rt.clone();
-                        rt.spawn_blocking(move || {
-                            let png = img.map(|i| encode_png(&i)).unwrap_or_default();
-                            if let Err(e) = tx.send(png) {
-                                log::debug!("http: screenshot reply dropped: {e}");
-                            }
-                        });
-                    }
+                    let rt = self.rt.clone();
+                    rt.spawn_blocking(move || {
+                        let png = img.map(|i| encode_png(&i)).unwrap_or_default();
+                        if let Err(e) = reply.send(png) {
+                            log::debug!("http: screenshot reply dropped: {e}");
+                        }
+                    });
                 }
                 crate::server::ServerCommand::Quit => {
                     self.should_quit = true;
@@ -3067,14 +3057,10 @@ impl App {
             commands.push(cmd);
         }
         let changed = !commands.is_empty();
-        for cmd in commands {
-            match cmd {
+        for call in commands {
+            let resp = match call.cmd {
                 crate::ipc::IpcCommand::SplitPane { args, dir } => {
-                    let resp = self.handle_split_pane_ipc(args, dir);
-                    if let Some(tx) = &self.ipc_resp_tx
-                        && let Err(e) = tx.send(resp) {
-                            log::debug!("ipc: response dropped (cli gone): {e}");
-                        }
+                    self.handle_split_pane_ipc(args, dir)
                 }
                 crate::ipc::IpcCommand::ListPanes => {
                     let panes: Vec<crate::ipc::PaneInfo> = self
@@ -3094,16 +3080,16 @@ impl App {
                             })
                         })
                         .collect();
-                    if let Some(tx) = &self.ipc_resp_tx
-                        && let Err(e) = tx.send(crate::ipc::Response {
-                            ok: true,
-                            pane_id: None,
-                            panes: Some(panes),
-                            error: None,
-                        }) {
-                            log::debug!("ipc: list response dropped (cli gone): {e}");
-                        }
+                    crate::ipc::Response {
+                        ok: true,
+                        pane_id: None,
+                        panes: Some(panes),
+                        error: None,
+                    }
                 }
+            };
+            if let Err(e) = call.reply.send(resp) {
+                log::debug!("ipc: response dropped (cli gone): {e}");
             }
         }
         changed
