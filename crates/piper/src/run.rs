@@ -1,7 +1,5 @@
 //! Run substituted template via shell, or fall back to temp script file.
 
-use std::fs::File;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -101,46 +99,46 @@ fn load_last_output_from(path: &std::path::Path) -> Option<Vec<u8>> {
 /// Legacy fallback (no template args): write temp script exporting
 /// `PIPER_*` vars, print its path. Safe names work with
 /// `call` (cmd) / `source` (sh); numeric `%1%` can't be set from child.
-pub fn write_fallback_script(data: &Parsed) -> PathBuf {
+pub fn write_fallback_script(data: &Parsed) -> std::io::Result<PathBuf> {
     let mut path = std::env::temp_dir();
     if cfg!(target_os = "windows") {
         path.push("piper.cmd");
     } else {
         path.push("piper.sh");
     }
-    let mut file = File::create(&path).expect("piper: cannot create temp script");
-
+    // Render in memory and write once: an unwritable or full temp directory
+    // is then one reportable error instead of a panic on the first of a dozen
+    // `writeln!`s.
+    let shown = path.to_string_lossy();
+    let mut s = String::new();
     if !cfg!(target_os = "windows") {
-        writeln!(file, "#!/bin/sh").unwrap();
-        writeln!(file, "# source this file: . \"{}\"", path.to_string_lossy()).unwrap();
+        s.push_str(&format!("#!/bin/sh\n# source this file: . \"{shown}\"\n"));
         for (idx, line) in data.lines.iter().enumerate() {
-            writeln!(file, "PIPER_LINE_{}={}", idx + 1, escape_sh(line)).unwrap();
+            s.push_str(&format!("PIPER_LINE_{}={}\n", idx + 1, escape_sh(line)));
         }
         for (idx, word) in data.words.iter().enumerate() {
-            writeln!(file, "PIPER_{}={}", idx + 1, escape_sh(word)).unwrap();
+            s.push_str(&format!("PIPER_{}={}\n", idx + 1, escape_sh(word)));
         }
-        writeln!(file, "PIPER_ALL={}", escape_sh(&data.words.join(" "))).unwrap();
-        writeln!(
-            file,
-            "PIPER_COUNT={} PIPER_LINE_COUNT={}",
+        s.push_str(&format!("PIPER_ALL={}\n", escape_sh(&data.words.join(" "))));
+        s.push_str(&format!(
+            "PIPER_COUNT={} PIPER_LINE_COUNT={}\n",
             data.words.len(),
             data.lines.len()
-        )
-        .unwrap();
+        ));
     } else {
-        writeln!(file, "@echo off").unwrap();
-        writeln!(file, "rem call this file: call \"{}\"", path.to_string_lossy()).unwrap();
+        s.push_str(&format!("@echo off\nrem call this file: call \"{shown}\"\n"));
         for (idx, line) in data.lines.iter().enumerate() {
-            writeln!(file, "set \"PIPER_LINE_{}={}\"", idx + 1, escape_batch(line)).unwrap();
+            s.push_str(&format!("set \"PIPER_LINE_{}={}\"\n", idx + 1, escape_batch(line)));
         }
         for (idx, word) in data.words.iter().enumerate() {
-            writeln!(file, "set \"PIPER_{}={}\"", idx + 1, escape_batch(word)).unwrap();
+            s.push_str(&format!("set \"PIPER_{}={}\"\n", idx + 1, escape_batch(word)));
         }
-        writeln!(file, "set \"PIPER_ALL={}\"", escape_batch(&data.words.join(" "))).unwrap();
-        writeln!(file, "set \"PIPER_COUNT={}\"", data.words.len()).unwrap();
-        writeln!(file, "set \"PIPER_LINE_COUNT={}\"", data.lines.len()).unwrap();
+        s.push_str(&format!("set \"PIPER_ALL={}\"\n", escape_batch(&data.words.join(" "))));
+        s.push_str(&format!("set \"PIPER_COUNT={}\"\n", data.words.len()));
+        s.push_str(&format!("set \"PIPER_LINE_COUNT={}\"\n", data.lines.len()));
     }
-    path
+    std::fs::write(&path, s)?;
+    Ok(path)
 }
 
 /// Batch-safe value: double `%`, drop `\r`/`\n`, double inner quotes.

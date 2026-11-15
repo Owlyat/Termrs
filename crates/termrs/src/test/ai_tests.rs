@@ -1,5 +1,20 @@
     use super::*;
 
+    /// Conversation trimming cuts by bytes; on multi-byte text the naive slice
+    /// panicked ("not a char boundary") once a prompt passed 16 kB.
+    #[test]
+    fn conversation_tail_never_splits_a_char() {
+        // 3-byte chars so a 12_000-byte cut lands mid-character for most offsets.
+        for pad in 0..4 {
+            let s = format!("{}{}", "a".repeat(pad), "€".repeat(6_000));
+            let tail = tail_on_boundary(&s, 12_000);
+            assert!(tail.len() <= 12_000 && tail.len() > 11_990);
+            assert!(tail.chars().all(|c| c == '€' || c == 'a'));
+        }
+        assert_eq!(tail_on_boundary("short", 12_000), "short");
+        assert_eq!(tail_on_boundary("héllo", 4), "llo");
+    }
+
     #[test]
     fn prefers_fenced_block() {
         let a = "Sure!\n```sh\nls -la\n```\nThat lists files.";

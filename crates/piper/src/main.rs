@@ -29,11 +29,13 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn main() {
     let template: Vec<String> = std::env::args().skip(1).collect();
 
-    if template.iter().any(|a| a == "--help" || a == "-h") {
+    // Only a *leading* flag is piper's own: `... | piper du -h` and
+    // `piper sort -V` must reach the command they are written for.
+    if matches!(template.first().map(String::as_str), Some("--help" | "-h")) {
         print_help();
         return;
     }
-    if template.iter().any(|a| a == "--version" || a == "-V") {
+    if matches!(template.first().map(String::as_str), Some("--version" | "-V")) {
         println!("piper {VERSION}");
         return;
     }
@@ -48,11 +50,11 @@ fn main() {
     // (Git Bash/mintty: stdin is a held-open pipe there, so with no
     // pipe use `piper $! </dev/null`.)
     let mut buf = Vec::new();
-    if !std::io::stdin().is_terminal() {
-        std::io::stdin()
-            .lock()
-            .read_to_end(&mut buf)
-            .expect("piper: failed to read stdin");
+    if !std::io::stdin().is_terminal()
+        && let Err(e) = std::io::stdin().lock().read_to_end(&mut buf)
+    {
+        eprintln!("piper: failed to read stdin: {e}");
+        std::process::exit(1);
     }
 
     // Every piped input overwrites the recall slot %TEMP%/piper.
@@ -65,8 +67,13 @@ fn main() {
 
     if template.is_empty() {
         // Legacy fallback: no template -> temp script path on stdout.
-        let path = run::write_fallback_script(&data);
-        println!("{}", path.to_string_lossy());
+        match run::write_fallback_script(&data) {
+            Ok(path) => println!("{}", path.to_string_lossy()),
+            Err(e) => {
+                eprintln!("piper: cannot write temp script: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
 
@@ -79,9 +86,13 @@ fn main() {
             );
             std::process::exit(1);
         }
-        std::io::stdout()
-            .write_all(&effective)
-            .expect("piper: failed to write stdout");
+        // A closed downstream (`piper '$!' | head -c1`) is routine, not a bug.
+        if let Err(e) = std::io::stdout().write_all(&effective)
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            eprintln!("piper: failed to write stdout: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 

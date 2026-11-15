@@ -107,7 +107,9 @@ pub fn substitute_args_with_stdin(
 /// If `s[next..]` starts with `=(`, find the matching `)` (quote- and
 /// depth-aware) and return (inner command, offset after `)`).
 fn try_transform_suffix(s: &str, next: usize) -> Option<(String, usize)> {
-    if next + 2 > s.len() || &s[next..next + 2] != "=(" {
+    // Compare bytes: `s[next..next + 2]` panics when `next + 2` lands inside a
+    // multi-byte character (`'$1日本'`).
+    if !s.as_bytes().get(next..)?.starts_with(b"=(") {
         return None;
     }
     extract_paren(s, next + 1)
@@ -361,14 +363,15 @@ fn eat_unix(s: &str, i: usize, data: &Parsed, all: &str) -> Option<(String, usiz
     }
 }
 
-/// Parse `lineN` / `line_N` (case-insensitive) -> 1-based N.
+/// Parse `lineN` / `line_N` (case-insensitive) -> 1-based N. `line0` is not a
+/// line (callers compute `N - 1`, which underflows for 0), so it passes through.
 fn parse_line_key(inner: &str) -> Option<usize> {
     let low = inner.to_ascii_lowercase();
     let digits = low.strip_prefix("line")?.strip_prefix('_').unwrap_or_else(|| &low[4..]);
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok()
+    digits.parse().ok().filter(|&n| n >= 1)
 }
 
 #[cfg(test)]
@@ -421,6 +424,26 @@ mod tests {
     fn missing_index_is_empty() {
         let d = data();
         assert_eq!(substitute_arg("[%9%][$9]", &d), "[][]");
+    }
+
+    /// Multi-byte text right after a placeholder used to panic in the `=(`
+    /// look-ahead (`s[next..next + 2]` not on a char boundary).
+    #[test]
+    fn multibyte_after_placeholder_does_not_panic() {
+        let d = data();
+        assert_eq!(substitute_arg("$1日本", &d), "1日本");
+        assert_eq!(substitute_arg("%1%€", &d), "1€");
+        assert_eq!(substitute_arg("$1a€", &d), "1a€");
+        assert_eq!(substitute_arg("$@é", &d), "1 2 3 hello world ___é");
+    }
+
+    /// `line0` is not a line: it must pass through, not underflow `n - 1`.
+    #[test]
+    fn line_zero_passes_through() {
+        let d = data();
+        assert_eq!(substitute_arg("$line0", &d), "$line0");
+        assert_eq!(substitute_arg("${line0}", &d), "${line0}");
+        assert_eq!(substitute_arg("%line0%", &d), "%line0%");
     }
 
     #[test]

@@ -194,7 +194,9 @@ pub fn run_full(
         if conversation.len() > 16_000 {
             // Keep the system head and the recent tail; the middle is the
             // oldest probe traffic, least relevant for the next turn.
-            let tail = conversation[conversation.len() - 12_000..].to_string();
+            // Byte offsets: start the tail on a char boundary, or the slice
+            // panics on any multi-byte text (accents, CJK, em dashes).
+            let tail = tail_on_boundary(&conversation, 12_000).to_string();
             conversation = format!("{system}\n\n[... truncated ...]\n{tail}");
         }
     }
@@ -203,6 +205,16 @@ pub fn run_full(
     } else {
         Err(format!("AI returned no command: {}", truncate(&last_legacy, 300)))
     }
+}
+
+/// The last `keep` bytes of `s`, moved forward to the next char boundary so
+/// the slice never splits a multi-byte character.
+fn tail_on_boundary(s: &str, keep: usize) -> &str {
+    let mut cut = s.len().saturating_sub(keep);
+    while !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    &s[cut..]
 }
 
 /// Build the first prompt: the goal plus OS/ARCH context plus
