@@ -410,6 +410,9 @@ fn code_matches(expected: &str, got: &str) -> bool {
 }
 
 /// Read one length-prefixed frame.
+/// Only the (network) end-to-end tests read at the default cap now; the
+/// server paths use [`read_frame_capped`].
+#[allow(dead_code)]
 async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, String> {
     read_frame_capped(reader, MAX_BODY).await
 }
