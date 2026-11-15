@@ -114,7 +114,8 @@ impl LayoutFile {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))
+        crate::config::write_atomic(path, &text)
+            .map_err(|e| format!("write {}: {e}", path.display()))
     }
 
     /// Snapshot the live workspaces into a saveable file.

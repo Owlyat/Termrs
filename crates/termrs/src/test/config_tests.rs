@@ -259,3 +259,72 @@
         assert_eq!(back.matches("font_size =").count(), 1, "back: {back}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "termrs-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A `[general] # comment` header is still the general table: the old
+    /// exact-match missed it and appended a *second* `[general]`, which made
+    /// the file fail to parse on the next load.
+    #[test]
+    fn set_general_key_sees_header_with_comment() {
+        let text = "[general] # main settings\nfont_size = 14\n";
+        let out = set_general_key(text, "font_size", "20");
+        assert_eq!(out, "[general] # main settings\nfont_size = 20\n");
+        assert_eq!(out.matches("[general]").count(), 1);
+        toml::from_str::<Config>(&out).expect("still valid toml");
+        // `[[general]]`-like and other tables are not it.
+        assert!(!is_general_header("[generalx]"));
+        assert!(!is_general_header("[[general]]"));
+        assert!(is_general_header("[ general ]"));
+    }
+
+    /// Absurd sizes from a hand-edited file are clamped, not honoured.
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        let cfg = Config::parse_with_source("[general]\nfont_size = 5000\nscrollback = 99999999\n", None).unwrap();
+        assert_eq!(cfg.general.font_size, MAX_FONT_SIZE);
+        assert_eq!(cfg.general.scrollback, MAX_SCROLLBACK);
+        let cfg = Config::parse_with_source("[general]\nfont_size = 1\nscrollback = 0\n", None).unwrap();
+        assert_eq!(cfg.general.font_size, MIN_FONT_SIZE);
+        assert_eq!(cfg.general.scrollback, 2000);
+    }
+
+    /// Writes replace the file whole and leave no temp file behind.
+    #[test]
+    fn write_atomic_replaces_without_leftovers() {
+        let dir = scratch_dir("atomic");
+        let path = dir.join("layout.toml");
+        write_atomic(&path, "first").unwrap();
+        write_atomic(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["layout.toml".to_string()], "temp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// First-run bootstrap writes defaults but never clobbers an existing file.
+    #[test]
+    fn bootstrap_never_overwrites_existing_config() {
+        let dir = scratch_dir("boot");
+        let path = dir.join("sub").join("config.toml");
+        assert_eq!(Config::bootstrap_default_at(&path), Some(path.clone()));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("[general]"));
+        std::fs::write(&path, "# mine\n").unwrap();
+        assert_eq!(Config::bootstrap_default_at(&path), Some(path.clone()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }

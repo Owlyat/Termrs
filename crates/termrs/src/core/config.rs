@@ -40,6 +40,16 @@ fn default_scrollback() -> usize {
     2000
 }
 
+/// Smallest/largest `font_size` honoured. The zoom keys already stay in
+/// 6..=48; this bounds a hand-edited value (`font_size = 5000` made the cell
+/// larger than the window and the glyph raster allocation explode).
+pub const MIN_FONT_SIZE: u32 = 6;
+pub const MAX_FONT_SIZE: u32 = 96;
+
+/// Largest `scrollback` honoured. Each retained line costs a full row of
+/// cells, and the scrollback viewer addresses lines with a `u16`.
+pub const MAX_SCROLLBACK: usize = 60_000;
+
 fn default_font_size() -> u32 {
     16
 }
@@ -844,10 +854,20 @@ impl Config {
             .map_err(|e| format!("read {}: {e}", path.display()))?;
         let font = toml::Value::String(self.general.font.clone()).to_string();
         let out = set_general_key(&text, "font", &font);
-        let size = self.general.font_size.max(6).to_string();
+        let size = self.general.font_size.max(MIN_FONT_SIZE).to_string();
         let out = set_general_key(&out, "font_size", &size);
-        std::fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))?;
+        write_atomic(path, &out).map_err(|e| format!("write {}: {e}", path.display()))?;
         Ok(path.clone())
+    }
+
+    /// Bring hand-edited values into the ranges the renderer can handle.
+    fn normalize(&mut self) {
+        let g = &mut self.general;
+        g.font_size = g.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        g.scrollback = match g.scrollback {
+            0 => default_scrollback(),
+            n => n.min(MAX_SCROLLBACK),
+        };
     }
 
     /// Parse config text, keeping [`Config::source`] on the result.
@@ -855,9 +875,7 @@ impl Config {
     pub fn parse_with_source(text: &str, source: Option<PathBuf>) -> Result<Self, String> {
         match toml::from_str::<Config>(text) {
             Ok(mut cfg) => {
-                if cfg.general.scrollback == 0 {
-                    cfg.general.scrollback = default_scrollback();
-                }
+                cfg.normalize();
                 cfg.source = source;
                 Ok(cfg)
             }
@@ -923,11 +941,21 @@ impl Config {
             && std::fs::create_dir_all(dir).is_err() {
                 return None;
             }
-        match std::fs::write(path, Self::default_toml()) {
+        // `create_new` fails if the file exists. `is_file()` above can be
+        // wrong (a cloud-sync placeholder or an antivirus lock reports an
+        // error), and a plain `fs::write` would then truncate a real config.
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, Self::default_toml().as_bytes()));
+        match written {
             Ok(()) => {
                 eprintln!("termrs: wrote default config to {}", path.display());
                 Some(path.to_path_buf())
             }
+            // Lost a race with something that created it: use that file.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Some(path.to_path_buf()),
             Err(e) => {
                 eprintln!(
                     "termrs: cannot write default config to {}: {e}",
@@ -935,6 +963,24 @@ impl Config {
                 );
                 None
             }
+        }
+    }
+
+    /// Built-in defaults, remembering which file (if any) they stand in for.
+    fn with_defaults(source: Option<PathBuf>) -> Self {
+        Self {
+            general: General::default(),
+            window: Window::default(),
+            theme: Theme::default(),
+            ai: Ai::default(),
+            commands: Commands::default(),
+            fx: FxConfig::default(),
+            keys: Keys::default(),
+            macros: Vec::new(),
+            mouse: Mouse::default(),
+            share: Share::default(),
+            pane: Pane::default(),
+            source,
         }
     }
 
@@ -952,69 +998,54 @@ impl Config {
         if let Some(path) = Self::bootstrap_default() {
             return Self::load_file(&path);
         }
-        Self {
-            general: General::default(),
-            window: Window::default(),
-            theme: Theme::default(),
-            ai: Ai::default(),
-            commands: Commands::default(),
-            fx: FxConfig::default(),
-            keys: Keys::default(),
-            macros: Vec::new(),
-            mouse: Mouse::default(),
-            share: Share::default(),
-            pane: Pane::default(),
-            source: None,
-        }
+        Self::with_defaults(None)
     }
 
     /// Load one file; missing/unparseable -> defaults (with stderr note).
     fn load_file(path: &std::path::Path) -> Self {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(_) => {
-                return Self {
-                    general: General::default(),
-                    window: Window::default(),
-            theme: Theme::default(),
-            ai: Ai::default(),
-            commands: Commands::default(),
-                    fx: FxConfig::default(),
-                    keys: Keys::default(),
-            macros: Vec::new(),
-            mouse: Mouse::default(),
-                    share: Share::default(),
-            pane: Pane::default(),
-                    source: Some(path.to_path_buf()),
-                };
-            }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::with_defaults(Some(path.to_path_buf()));
         };
-        match toml::from_str::<Config>(&text) {
-            Ok(mut cfg) => {
-                if cfg.general.scrollback == 0 {
-                    cfg.general.scrollback = default_scrollback();
-                }
-                cfg.source = Some(path.to_path_buf());
-                cfg
-            }
+        match Self::parse_with_source(&text, Some(path.to_path_buf())) {
+            Ok(cfg) => cfg,
             Err(e) => {
                 eprintln!("termrs: bad config {}: {e}; using defaults", path.display());
-                Self {
-                    general: General::default(),
-                    window: Window::default(),
-            theme: Theme::default(),
-            ai: Ai::default(),
-            commands: Commands::default(),
-                    fx: FxConfig::default(),
-                    keys: Keys::default(),
-            macros: Vec::new(),
-            mouse: Mouse::default(),
-                    share: Share::default(),
-            pane: Pane::default(),
-                    source: Some(path.to_path_buf()),
-                }
+                Self::with_defaults(Some(path.to_path_buf()))
             }
         }
+    }
+}
+
+/// Replace `path`'s contents without ever leaving a truncated file: write a
+/// sibling temp file, then rename it over the target (atomic on one volume).
+/// A crash or full disk mid-write leaves the old file intact. A symlinked
+/// target (dotfile managers) is followed so the link itself survives.
+pub fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, contents)?;
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        if let Err(rm) = std::fs::remove_file(&tmp) {
+            log::debug!("config: cannot remove temp file {}: {rm}", tmp.display());
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Whether a trimmed TOML line is the `[general]` table header, tolerating a
+/// trailing comment (`[general] # main settings`).
+fn is_general_header(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix('[') else {
+        return false;
+    };
+    match rest.split_once(']') {
+        Some((name, tail)) => {
+            name.trim() == "general" && (tail.trim().is_empty() || tail.trim_start().starts_with('#'))
+        }
+        None => false,
     }
 }
 
@@ -1030,7 +1061,7 @@ fn set_general_key(text: &str, key: &str, value: &str) -> String {
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim();
         if t.starts_with('[') {
-            in_general = t == "[general]";
+            in_general = is_general_header(t);
             if in_general && general_at.is_none() {
                 general_at = Some(i);
             }

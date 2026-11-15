@@ -78,7 +78,9 @@ impl ScrollbackView {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let height = self.lines.len().max(1) as u16;
+        // `ScrollView` addresses rows with a `u16`; clamp instead of wrapping
+        // (65 536 lines used to wrap to a zero-height view).
+        let height = u16::try_from(self.lines.len().max(1)).unwrap_or(u16::MAX);
         let mut view = ScrollView::new(Size::new(self.width.max(1), height));
         view.render_widget(
             Paragraph::new(self.lines.join("\n")),
