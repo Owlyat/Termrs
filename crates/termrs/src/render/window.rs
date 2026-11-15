@@ -36,6 +36,18 @@ use std::sync::Mutex;
 /// Redraw cadence while panes are live (spinner + PTY output).
 const FRAME: Duration = Duration::from_millis(16);
 
+/// Poll cadence once nothing has happened for [`ACTIVE_WINDOW`]. Panes still
+/// need polling (shell exit, IPC/HTTP/MCP requests, AI results), but at 60 Hz
+/// an idle terminal wakes the CPU ~60 times a second for nothing. PTY output
+/// and keys wake the loop directly, so a slower idle tick costs no latency.
+const IDLE_FRAME: Duration = Duration::from_millis(50);
+
+/// How long after the last event the loop stays on [`FRAME`].
+const ACTIVE_WINDOW: Duration = Duration::from_millis(500);
+
+/// Pixels per scroll line for high-resolution (touchpad) wheel deltas.
+const WHEEL_PX_PER_LINE: f32 = 12.0;
+
 /// Backend lifetime pair + our image post-processor.
 type Term = Terminal<WgpuBackend<'static, 'static, ImagePostProcessor>>;
 
@@ -96,6 +108,11 @@ pub struct TermrsWindow {
     http_server: Option<crate::server::HttpServerHandle>,
     /// Address for the HTTP server (from --server flag).
     server_addr: Option<String>,
+    /// When the last window/user event arrived (drives the idle poll cadence).
+    last_active: Instant,
+    /// Fractional scroll lines from high-resolution wheel deltas, carried
+    /// across events (a 0.25-line delta is not zero).
+    wheel_accum: f32,
 }
 
 // §4 Entry points — read these first. `run` is the normal boot, `run_selftest`
@@ -193,6 +210,8 @@ impl TermrsWindow {
             current_backdrop: None,
             http_server: None,
             server_addr: None,
+            last_active: Instant::now(),
+            wheel_accum: 0.0,
         }
     }
 
@@ -236,7 +255,7 @@ impl TermrsWindow {
             .with_regular_fonts([font])
             .with_fonts(fallbacks)
             .with_width_and_height(Dimensions { width, height })
-            .with_font_size_px(font_size.max(6))
+            .with_font_size_px(scaled_font_px(font_size, window.scale_factor()))
             .with_fg_color(ratatui::style::Color::Rgb(
                 theme.fg[0],
                 theme.fg[1],
@@ -751,12 +770,17 @@ impl TermrsWindow {
                 terminal.backend_mut().post_processor_mut().set_rect(rect);
             }
         } else {
-            // Move the pixels out (no multi-MB copy).
+            // Cloned, not moved: the pixels stay in the app so a backend
+            // rebuild (font zoom, font picker) can re-upload them. An empty
+            // result means upload them next frame instead of blanking.
             let rgba = self
                 .app
-                .as_mut()
-                .and_then(|a| a.take_image_rgba())
+                .as_ref()
+                .and_then(|a| a.image_rgba())
                 .unwrap_or_default();
+            if rgba.is_empty() {
+                return;
+            }
             if let Some(terminal) = self.terminal.as_mut() {
                 terminal
                     .backend_mut()
@@ -949,6 +973,7 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.last_active = Instant::now();
         match event {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
@@ -1001,9 +1026,12 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
             WindowEvent::MouseWheel { delta, .. } => {
                 // Up = older lines (positive delta -> scroll up).
                 let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y as i32 * 3,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 12.0) as i32,
+                    MouseScrollDelta::LineDelta(_, y) => y * 3.0,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / WHEEL_PX_PER_LINE,
                 };
+                // Carry the fraction: a high-resolution wheel reports deltas
+                // well below one line, and `y as i32` used to floor them to 0.
+                let lines = take_whole_lines(&mut self.wheel_accum, lines);
                 if lines != 0 {
                     // Position-aware: a tracking pane under the cursor
                     // gets wheel buttons, else legacy pane scrollback.
@@ -1028,6 +1056,17 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // The surface is sized in physical pixels and the glyph
+                // height follows the DPI factor, so moving the window to a
+                // different-density display needs a backend rebuild.
+                let size = self
+                    .app
+                    .as_ref()
+                    .map(|a| a.font_size())
+                    .unwrap_or(self.config.general.font_size);
+                self.apply_font_size(size);
             }
             WindowEvent::Focused(focused) => {
                 // Track focus so keystrokes aimed at another window never reach
@@ -1083,6 +1122,7 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        self.last_active = Instant::now();
         match event {
             AppEvent::Key(press) => {
                 // Drain requests first (short borrow), then rebuild: the
@@ -1179,11 +1219,43 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
         if redraw && let Some(w) = &self.window {
             w.request_redraw();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME));
+        // Poll at display rate only while something is animating or input is
+        // recent; an idle terminal drops to a slower tick (output and keys
+        // wake the loop themselves, so this adds no input latency).
+        let cadence = if self.last_active.elapsed() < ACTIVE_WINDOW {
+            FRAME
+        } else {
+            IDLE_FRAME
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + cadence));
     }
 }
 
 // §7 Helpers (pure, no window state).
+
+/// Add a (possibly fractional) wheel delta to `accum` and return the whole
+/// lines to scroll now, keeping the remainder for the next event. Touchpads
+/// report deltas of a fraction of a line, which must add up instead of
+/// rounding to zero on every event.
+fn take_whole_lines(accum: &mut f32, lines: f32) -> i32 {
+    *accum += lines;
+    let whole = accum.trunc();
+    *accum -= whole;
+    // `as` saturates, so a NaN/infinite delta cannot wrap.
+    whole as i32
+}
+
+/// Glyph height in physical pixels for the GPU backend.
+///
+/// `font_size` in the config is a logical size (points), like WezTerm's; the
+/// backend rasterizes into a physical-pixel surface. Without the scale factor
+/// the text renders at half size on a 200% display.
+fn scaled_font_px(font_size: u32, scale_factor: f64) -> u32 {
+    let logical = font_size.max(crate::config::MIN_FONT_SIZE);
+    let px = (f64::from(logical) * scale_factor).round();
+    // A bogus scale factor must not ask for a zero or absurd glyph.
+    (px as u32).clamp(crate::config::MIN_FONT_SIZE, crate::config::MAX_FONT_SIZE * 4)
+}
 
 /// Translate winit modifier state into our own flags.
 fn mods_from(m: ModifiersState) -> Mods {
@@ -1202,3 +1274,44 @@ fn mods_from(m: ModifiersState) -> Mods {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{scaled_font_px, take_whole_lines};
+
+    /// Glyph height follows the display DPI, with sane bounds.
+    #[test]
+    fn font_size_scales_with_dpi() {
+        assert_eq!(scaled_font_px(16, 1.0), 16);
+        assert_eq!(scaled_font_px(16, 1.5), 24);
+        assert_eq!(scaled_font_px(16, 2.0), 32);
+        assert_eq!(scaled_font_px(16, 1.25), 20);
+        // Broken factors clamp instead of producing 0 or a gigantic glyph.
+        assert_eq!(scaled_font_px(16, 0.0), crate::config::MIN_FONT_SIZE);
+        assert_eq!(scaled_font_px(16, f64::NAN), crate::config::MIN_FONT_SIZE);
+        assert_eq!(scaled_font_px(16, 100.0), crate::config::MAX_FONT_SIZE * 4);
+        // Zero/garbage logical sizes get the minimum, not zero.
+        assert_eq!(scaled_font_px(0, 1.0), crate::config::MIN_FONT_SIZE);
+    }
+
+    /// Fractional deltas accumulate across events instead of flooring to 0.
+    #[test]
+    fn wheel_accumulates_fractional_lines() {
+        let mut acc = 0.0;
+        // 8 pixel-scroll events of 0.25 lines = 2 whole lines.
+        let mut total = 0;
+        for _ in 0..8 {
+            total += take_whole_lines(&mut acc, 0.25);
+        }
+        assert_eq!(total, 2);
+        assert!(acc.abs() < 1e-6);
+        // A large delta keeps its remainder.
+        assert_eq!(take_whole_lines(&mut acc, 3.75), 3);
+        assert!((acc - 0.75).abs() < 1e-6);
+        // Reverse direction cancels the carried remainder.
+        assert_eq!(take_whole_lines(&mut acc, -0.75), 0);
+        assert!(acc.abs() < 1e-6);
+    }
+}
+
+

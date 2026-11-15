@@ -2159,10 +2159,11 @@ impl App {
         self.image = Some(img);
     }
 
-    /// Take the open image's pixels (moved, not cloned) for upload.
-    /// Leaves the image open (path/dims) but with empty pixels.
-    pub fn take_image_rgba(&mut self) -> Option<Vec<u8>> {
-        self.image.as_mut().map(|i| std::mem::take(&mut i.rgba))
+    /// Copy of the open image's pixels for upload. A copy (not a move) so the
+    /// GPU layer can be rebuilt — e.g. after a font-size change recreates the
+    /// backend — without the overlay going blank.
+    pub fn image_rgba(&self) -> Option<Vec<u8>> {
+        self.image.as_ref().map(|i| i.rgba.clone())
     }
 
     /// Kitty graphics for every visible pane of the current workspace,

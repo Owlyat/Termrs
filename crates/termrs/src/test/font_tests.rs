@@ -207,7 +207,26 @@
             assert!(p.width > 10 && p.height > 10, "{}x{}", p.width, p.height);
             assert_eq!(p.rgba.len(), (p.width * p.height) as usize * 4);
             // Ink check: some pixel must differ from the background.
-            let ink = p.rgba.chunks_exact(4).any(|px| px[0] > 10 || px[1] > 10 || px[2] > 10);
+            let ink = p
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 10 || px[1] > 10 || px[2] > 10);
             assert!(ink, "preview of {} drew nothing", first.path.display());
         }
     }
+
+    /// Re-applying the same font must reuse the leaked bytes (the GPU keeps
+    /// `&'static` data), not leak another copy per load.
+    #[test]
+    fn identical_font_bytes_are_leaked_once() {
+        let a = leak_cached(vec![1, 2, 3, 4]);
+        let b = leak_cached(vec![1, 2, 3, 4]);
+        assert_eq!(a.as_ptr(), b.as_ptr(), "same content leaked twice");
+        let c = leak_cached(vec![1, 2, 3, 5]);
+        assert_ne!(a.as_ptr(), c.as_ptr(), "different content must not share");
+        assert_eq!(c, &[1, 2, 3, 5]);
+    }
+
+

@@ -3045,3 +3045,45 @@
         let _ = std::fs::remove_file(&layout);
         rt.shutdown_background();
     }
+
+    /// Reading the open image's pixels for upload must not consume them:
+    /// after a font-size change recreates the GPU backend, the overlay
+    /// re-uploads from the same app state and used to come out blank.
+    #[test]
+    fn open_image_pixels_survive_repeated_uploads() {
+        let _guard = crate::pty::lock_pty_tests();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (wake, _rx) = crossbeam_channel::unbounded::<()>();
+        let layout = unique_temp_path("img");
+        let mut app = App::new(
+            Config::default(),
+            Some(layout.clone()),
+            rt.handle(),
+            &wake,
+            None,
+            None,
+            false,
+        )
+        .expect("app boots");
+        app.set_image_for_test(ImageView {
+            path: "test.png".into(),
+            dims: (2, 2),
+            rgba: vec![7u8; 2 * 2 * 4],
+        });
+
+        let first = app.image_rgba().expect("pixels");
+        let second = app.image_rgba().expect("pixels after a rebuild");
+        assert_eq!(first, second, "second upload got different pixels");
+        assert_eq!(second.len(), 16);
+        assert!(app.image_ref().is_some_and(|i| i.path == "test.png"));
+
+        for w in &mut app.workspaces {
+            w.kill_all();
+        }
+        let _ = std::fs::remove_file(&layout);
+        rt.shutdown_background();
+    }
+

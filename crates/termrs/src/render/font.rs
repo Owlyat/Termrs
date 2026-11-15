@@ -9,10 +9,42 @@
 // File order (§7-module-map §3): §2 `FontSet` → §4 `load_set` entry → §7
 // OS candidate dirs + metric helpers.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 /// Primary font plus ordered fallbacks, all leaked to `'static`.
 pub struct FontSet {
     pub primary: &'static [u8],
     pub fallbacks: Vec<&'static [u8]>,
+}
+
+/// Leak `bytes` for the GPU backend, reusing an identical earlier copy.
+///
+/// `ratatui-wgpu` keeps `&'static [u8]` font data for the backend's lifetime,
+/// so the bytes cannot be freed while the process runs. Re-applying a font
+/// (font picker, hot-reload) used to leak a fresh copy every time — several
+/// MB, times up to six fallbacks. Keying on a content hash bounds the leak to
+/// distinct fonts instead of to load count.
+fn leak_cached(bytes: Vec<u8>) -> &'static [u8] {
+    /// FNV-1a: cheap; a collision would only mean two fonts share a buffer.
+    fn hash(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+    static CACHE: OnceLock<Mutex<HashMap<u64, &'static [u8]>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = hash(&bytes);
+    let mut map = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&leaked) = map.get(&key) {
+        return leaked;
+    }
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    map.insert(key, leaked);
+    leaked
 }
 
 /// Read the configured font (or the first system monospace found) and any
@@ -23,7 +55,7 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
         let mut found = None;
         for path in candidates() {
             if let Ok(bytes) = std::fs::read(&path) {
-                found = Some(Box::leak(bytes.into_boxed_slice()) as &'static [u8]);
+                found = Some(leak_cached(bytes));
                 break;
             }
         }
@@ -31,7 +63,7 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
     } else {
         let bytes = std::fs::read(configured)
             .map_err(|e| format!("cannot read font {configured:?}: {e}"))?;
-        Box::leak(bytes.into_boxed_slice())
+        leak_cached(bytes)
     };
 
     let mut set = Vec::new();
@@ -43,14 +75,14 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
         // last so common text never touches their advances.
         for mut bytes in collect_auto_fallbacks(&fallback_candidates()) {
             normalize_fallback_metrics(primary, &mut bytes);
-            set.push(Box::leak(bytes.into_boxed_slice()) as &'static [u8]);
+            set.push(leak_cached(bytes));
         }
     } else {
         for f in fallbacks {
             match std::fs::read(f) {
                 Ok(mut bytes) => {
                     normalize_fallback_metrics(primary, &mut bytes);
-                    set.push(Box::leak(bytes.into_boxed_slice()) as &'static [u8]);
+                    set.push(leak_cached(bytes));
                 }
                 Err(e) => eprintln!("termrs: cannot read fallback font {f:?}: {e}"),
             }
