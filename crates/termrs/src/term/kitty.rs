@@ -47,6 +47,23 @@ const MAX_IMAGES: usize = 24;
 /// cannot grow the reassembly buffer without bound.
 const MAX_APC: usize = 8 * 1024 * 1024;
 
+/// Cap on the base64 text accumulated across `m=1` chunks of one transmission.
+/// `MAX_APC` bounds each control string, not their sum, so without this a
+/// hostile stream of endless chunks grows `PendingTx::data` until OOM.
+const MAX_PENDING: usize = 64 * 1024 * 1024;
+
+/// Largest accepted image side, in pixels. Stays under the 8192 texture-size
+/// limit every wgpu backend guarantees; an upload past the device limit is a
+/// validation error that aborts the whole process.
+const MAX_DIM: u32 = 8192;
+
+/// Largest accepted image area (64 MiB of RGBA), whatever the side lengths.
+const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// Decoded bytes retained per pane across all stored images. The image-count
+/// cap alone allows `MAX_IMAGES` images of `MAX_PIXELS` each (1.5 GiB).
+const MAX_STORE_BYTES: usize = 256 * 1024 * 1024;
+
 // §2 Types.
 
 /// One decoded image, keyed by its protocol id.
@@ -294,6 +311,11 @@ impl KittyStore {
             if control.id.is_some() {
                 p.control = control.clone();
             }
+            if p.data.len().saturating_add(payload.len()) > MAX_PENDING {
+                log::warn!("kitty: chunked transmission exceeds {MAX_PENDING} bytes, dropped");
+                self.pending = None;
+                return;
+            }
             p.data.push_str(payload);
             return;
         }
@@ -369,10 +391,9 @@ impl KittyStore {
         let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
             return;
         };
-        let Ok(img) = image::load_from_memory(&raw) else {
+        let Some(rgba) = decode_bounded(&raw) else {
             return;
         };
-        let rgba = img.to_rgba8();
         let (width, height) = (rgba.width(), rgba.height());
         if width == 0 || height == 0 {
             return;
@@ -473,6 +494,18 @@ impl KittyStore {
             let old = self.order.remove(0);
             self.remove_image(old);
         }
+        self.evict_to_budget();
+    }
+
+    /// Drop the oldest images until the store fits its byte budget. The newest
+    /// image always survives, so one large image is still displayable.
+    fn evict_to_budget(&mut self) {
+        let mut total: usize = self.images.values().map(|i| i.rgba.len()).sum();
+        while total > MAX_STORE_BYTES && self.order.len() > 1 {
+            let old = self.order.remove(0);
+            total = total.saturating_sub(self.images.get(&old).map_or(0, |i| i.rgba.len()));
+            self.remove_image(old);
+        }
     }
 
     /// Decode and store the payload described by `control`. Returns whether an
@@ -509,6 +542,7 @@ impl KittyStore {
             let old = self.order.remove(0);
             self.remove_image(old);
         }
+        self.evict_to_budget();
         log::info!(
             "kitty: image {id} {width}x{height} (f{}) stored ({} retained)",
             control.format.unwrap_or(32),
@@ -755,30 +789,63 @@ fn decode(raw: &[u8], control: &Control) -> Option<(u32, u32, Vec<u8>)> {
     match control.format.unwrap_or(32) {
         24 => {
             let (w, h) = dims(control)?;
-            let need = (w as usize) * (h as usize) * 3;
+            let pixels = pixel_count(w, h)?;
+            let need = pixels.checked_mul(3)?;
             if raw.len() < need {
                 return None;
             }
-            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
-            for px in raw[..need].chunks_exact(3) {
+            let mut out = Vec::with_capacity(pixels.checked_mul(4)?);
+            for px in raw[..need].as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             Some((w, h, out))
         }
         32 => {
             let (w, h) = dims(control)?;
-            let need = (w as usize) * (h as usize) * 4;
+            let need = pixel_count(w, h)?.checked_mul(4)?;
             if raw.len() < need {
                 return None;
             }
             Some((w, h, raw[..need].to_vec()))
         }
         100 => {
-            let img = image::load_from_memory(raw).ok()?.to_rgba8();
+            let img = decode_bounded(raw)?;
             Some((img.width(), img.height(), img.into_raw()))
         }
         _ => None,
     }
+}
+
+/// `w * h` when both sides and the area are within the accepted limits.
+/// Dimensions come straight from the PTY stream, so the product must never be
+/// computed unchecked (it overflows `usize` on 32-bit and aborts a build with
+/// overflow checks) and must stay uploadable as a GPU texture.
+fn pixel_count(w: u32, h: u32) -> Option<usize> {
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return None;
+    }
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels > MAX_PIXELS {
+        return None;
+    }
+    usize::try_from(pixels).ok()
+}
+
+/// Decode an encoded image (PNG/JPEG/GIF) with the same size limits as raw
+/// transmissions. The header is checked before any pixel buffer is allocated,
+/// so a tiny file declaring a huge canvas is refused instead of expanded.
+fn decode_bounded(raw: &[u8]) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DIM);
+    limits.max_image_height = Some(MAX_DIM);
+    limits.max_alloc = Some(MAX_PIXELS * 4 * 2);
+    reader.limits(limits);
+    let img = reader.decode().ok()?.to_rgba8();
+    pixel_count(img.width(), img.height())?;
+    Some(img)
 }
 
 /// Source dimensions from a control string, both present and non-zero.

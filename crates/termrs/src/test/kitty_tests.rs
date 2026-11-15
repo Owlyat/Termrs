@@ -395,3 +395,61 @@
         assert_eq!(store.len(), 0);
         assert_eq!(parser.screen().size(), (4, 40));
     }
+
+    /// Hostile dimensions must be refused, not multiplied: `u32::MAX` squared
+    /// overflows `usize` and used to abort the whole process.
+    #[test]
+    fn oversized_dimensions_are_rejected_without_overflow() {
+        for fmt in [24, 32] {
+            let control = parse_control(&format!("a=t,f={fmt},i=1,s=4294967295,v=4294967295"));
+            assert!(decode(&[0; 16], &control).is_none());
+        }
+        let control = parse_control("a=t,f=32,i=1,s=8193,v=1");
+        assert!(decode(&[0; 16], &control).is_none(), "side above MAX_DIM");
+        let control = parse_control("a=t,f=32,i=1,s=8192,v=8192");
+        assert!(decode(&[0; 16], &control).is_none(), "area above MAX_PIXELS");
+        assert_eq!(pixel_count(8192, 2048), Some(16 * 1024 * 1024));
+        assert_eq!(pixel_count(0, 5), None);
+    }
+
+    /// A valid PNG wider than the GPU-safe limit is refused (it would fail
+    /// texture validation and abort the process), while a normal one decodes.
+    #[test]
+    fn png_wider_than_max_dim_is_refused() {
+        let wide = image::RgbaImage::from_pixel(MAX_DIM + 8, 1, image::Rgba([1, 2, 3, 255]));
+        let mut buf = Vec::new();
+        wide.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_bounded(&buf).is_none());
+        assert!(decode_bounded(&tiny_png()).is_some());
+    }
+
+    /// Endless `m=1` chunks cannot grow the reassembly buffer without bound.
+    #[test]
+    fn chunked_transmission_is_capped() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        let chunk = "A".repeat(4 * 1024 * 1024);
+        let seq = format!("\x1b_Gi=1,a=t,f=32,s=1,v=1,m=1;{chunk}\x1b\\").into_bytes();
+        for _ in 0..24 {
+            store.feed(&seq, &mut parser);
+        }
+        let held = store.pending.as_ref().map_or(0, |p| p.data.len());
+        assert!(held <= MAX_PENDING, "pending grew to {held} bytes");
+    }
+
+    /// The store evicts oldest-first once decoded bytes exceed the budget.
+    #[test]
+    fn store_is_bounded_by_bytes() {
+        let mut store = KittyStore::new();
+        let mut parser = vt100::Parser::new(4, 4, 0);
+        // 2048x2048 RGBA = 16 MiB each; 20 of them is 320 MiB > the budget.
+        for id in 1..=20 {
+            store.feed(&transmit_rgba(id, 2048, 2048), &mut parser);
+        }
+        let bytes: usize = store.images.values().map(|i| i.rgba.len()).sum();
+        assert!(bytes <= MAX_STORE_BYTES, "retained {bytes} bytes");
+        assert!(store.images.contains_key(&20), "newest image must survive");
+    }
+
+
