@@ -32,7 +32,7 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024;
 
 /// Read `reader` as UTF-8, refusing anything over `max` bytes.
-fn read_capped<R: std::io::Read>(reader: R, max: u64) -> Result<String, String> {
+pub(crate) fn read_capped<R: std::io::Read>(reader: R, max: u64) -> Result<String, String> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
     reader
@@ -93,7 +93,7 @@ pub fn fetch_topic(topic: &str) -> Result<String, String> {
 
 /// True when a response body looks like the cheat.sh HTML frontend rather
 /// than a text sheet (doctype or root tag near the start).
-fn is_html_body(text: &str) -> bool {    text.chars()
+pub(crate) fn is_html_body(text: &str) -> bool {    text.chars()
         .take(2048)
         .collect::<String>()
         .to_ascii_lowercase()
@@ -162,7 +162,7 @@ pub fn parse_sheet(text: &str) -> Vec<CheatEntry> {
 /// Multi-source section header (`cheat:fd`, `tldr:fd`, `cheat:git/log`):
 /// a known source prefix plus a spaceless topic. Never a runnable command,
 /// so it is skipped instead of imported.
-fn is_section_header(line: &str) -> bool {
+pub(crate) fn is_section_header(line: &str) -> bool {
     if let Some((src, topic)) = line.split_once(':')
         && matches!(src, "cheat" | "tldr")
             && !topic.is_empty()
@@ -253,7 +253,7 @@ pub fn dedupe_new(
 
 /// Percent-encode a cheat.sh topic, keeping the characters topics actually
 /// use (`/` subtopics, `:` and `+` modifiers) readable.
-fn encode_topic(topic: &str) -> String {
+pub(crate) fn encode_topic(topic: &str) -> String {
     let mut out = String::new();
     for b in topic.trim().bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b':' | b'+')
@@ -266,6 +266,4 @@ fn encode_topic(topic: &str) -> String {
     out
 }
 
-#[cfg(test)]
-#[path = "../test/cheatsheet_tests.rs"]
-mod tests;
+

@@ -347,7 +347,7 @@ async fn ask(shared: &McpShared, kind: McpQueryKind) -> Result<McpReply, CallToo
 
 /// `"ansi"` (any case, surrounding whitespace ignored) requests SGR-colored
 /// screen text; anything else (including absent) means plain text.
-fn wants_ansi(format: Option<&str>) -> bool {
+pub(crate) fn wants_ansi(format: Option<&str>) -> bool {
     format.is_some_and(|f| f.trim().eq_ignore_ascii_case("ansi"))
 }
 
@@ -693,6 +693,4 @@ tool_box!(
     ]
 );
 
-#[cfg(test)]
-#[path = "../test/mcp_tests.rs"]
-mod tests;
+

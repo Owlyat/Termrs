@@ -80,11 +80,11 @@ pub struct ShareShared {
     pub allow_control: bool,
     /// Raw PTY output fanned out to connected viewers.
     pub out_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
-    query_tx: crossbeam_channel::Sender<ShareQuery>,
+    pub(crate) query_tx: crossbeam_channel::Sender<ShareQuery>,
     /// The single viewer allowed to type, once one has claimed it.
-    controller: Mutex<Option<EndpointId>>,
+    pub(crate) controller: Mutex<Option<EndpointId>>,
     /// Wrong session codes seen (guards against guessing the code).
-    bad_codes: AtomicUsize,
+    pub(crate) bad_codes: AtomicUsize,
 }
 
 impl ShareShared {
@@ -119,7 +119,7 @@ impl ShareShared {
 
     /// Claim the controller slot for `id`. The first claimant wins; it keeps
     /// control on reconnect, and other viewers stay read-only.
-    fn claim_controller(&self, id: &EndpointId) -> bool {
+    pub(crate) fn claim_controller(&self, id: &EndpointId) -> bool {
         if !self.allow_control {
             return false;
         }
@@ -133,7 +133,7 @@ impl ShareShared {
         }
     }
 
-    fn release_controller(&self, id: &EndpointId) {
+    pub(crate) fn release_controller(&self, id: &EndpointId) {
         let mut guard = self.controller.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref() == Some(id) {
             *guard = None;
@@ -174,7 +174,7 @@ pub fn generate_code(len: usize) -> String {
 
 /// Build the link a viewer opens: the page URL with `#ticket=…&code=…`.
 /// Without a page URL the ticket itself is returned (paste it into the page).
-fn build_link(page_url: &str, ticket: &str, code: &str) -> String {
+pub(crate) fn build_link(page_url: &str, ticket: &str, code: &str) -> String {
     let base = page_url.trim();
     if base.is_empty() {
         ticket.to_string()
@@ -397,7 +397,7 @@ impl Drop for ControlGuard<'_> {
 
 /// Constant-time comparison of a session code. `==` exits at the first
 /// differing byte, which leaks how much of a guess was right.
-fn code_matches(expected: &str, got: &str) -> bool {
+pub(crate) fn code_matches(expected: &str, got: &str) -> bool {
     let (a, b) = (expected.as_bytes(), got.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -413,14 +413,16 @@ fn code_matches(expected: &str, got: &str) -> bool {
 /// Only the (network) end-to-end tests read at the default cap now; the
 /// server paths use [`read_frame_capped`].
 #[allow(dead_code)]
-async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, String> {
+pub(crate) async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Frame, String> {
     read_frame_capped(reader, MAX_BODY).await
 }
 
 /// Read one length-prefixed frame, refusing bodies larger than `max_body`.
 /// The cap is checked before allocating, so an untrusted peer cannot ask for
 /// a huge buffer.
-async fn read_frame_capped<R: tokio::io::AsyncRead + Unpin>(
+pub(crate) async fn read_frame_capped<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     max_body: usize,
 ) -> Result<Frame, String> {
@@ -444,7 +446,7 @@ async fn read_frame_capped<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// Write one length-prefixed frame.
-async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+pub(crate) async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Frame,
 ) -> Result<(), String> {
@@ -456,6 +458,4 @@ async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer.flush().await.map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
-#[path = "../test/share_tests.rs"]
-mod tests;
+

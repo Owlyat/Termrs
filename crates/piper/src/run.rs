@@ -89,11 +89,11 @@ pub fn load_last_output() -> Option<Vec<u8>> {
     load_last_output_from(&cache_path())
 }
 
-fn save_last_output_to(path: &std::path::Path, buf: &[u8]) {
+pub(crate) fn save_last_output_to(path: &std::path::Path, buf: &[u8]) {
     let _ = std::fs::write(path, buf);
 }
 
-fn load_last_output_from(path: &std::path::Path) -> Option<Vec<u8>> {
+pub(crate) fn load_last_output_from(path: &std::path::Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 /// Legacy fallback (no template args): write temp script exporting
@@ -159,31 +159,4 @@ fn escape_sh(s: &str) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn scratch_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("piper-test-{}-{name}", std::process::id()))
-    }
-
-    #[test]
-    fn recall_slot_roundtrip_and_overwrite() {
-        let p = scratch_path("recall");
-        // Missing file -> None.
-        assert!(load_last_output_from(&p).is_none());
-        save_last_output_to(&p, b"https://example.com/one-piece\0");
-        // Raw bytes preserved exactly (NUL kept in the slot).
-        assert_eq!(
-            load_last_output_from(&p).as_deref(),
-            Some(b"https://example.com/one-piece\0".as_slice())
-        );
-        // Overwrite replaces previous content.
-        save_last_output_to(&p, b"second");
-        assert_eq!(
-            load_last_output_from(&p).as_deref(),
-            Some(b"second".as_slice())
-        );
-        std::fs::remove_file(&p).ok();
-    }
-}

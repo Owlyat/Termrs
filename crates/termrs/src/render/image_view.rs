@@ -9,7 +9,7 @@
 /// Largest image side uploaded to the GPU. Every wgpu backend guarantees
 /// `max_texture_dimension_2d = 8192`; a larger upload is a validation error
 /// that aborts the process, so images are downscaled to fit instead.
-const MAX_GPU_DIM: u32 = 8192;
+pub(crate) const MAX_GPU_DIM: u32 = 8192;
 
 /// Largest image area decoded eagerly (32 Mi pixels = 128 MiB of RGBA).
 /// Bounds the peak allocation for a photograph-sized image and its resize.
@@ -96,62 +96,6 @@ pub fn is_image(name: &str) -> bool {
         .any(|ext| lower.ends_with(&format!(".{ext}")))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "termrs-img-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn write_png(dir: &std::path::Path, name: &str, w: u32, h: u32) -> String {
-        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([1, 2, 3, 255]));
-        let path = dir.join(name);
-        img.save(&path).unwrap();
-        path.to_string_lossy().into_owned()
-    }
-
-    #[test]
-    fn decodes_normal_image() {
-        let dir = scratch("ok");
-        let path = write_png(&dir, "tiny.png", 3, 2);
-        let px = decode(&path).expect("decode");
-        assert_eq!((px.width, px.height), (3, 2));
-        assert_eq!(px.data.len(), 3 * 2 * 4);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// An image wider than the GPU texture limit is downscaled, not rejected
-    /// (uploading it as-is aborts the process in wgpu validation).
-    #[test]
-    fn oversized_image_is_downscaled_to_gpu_limit() {
-        let dir = scratch("wide");
-        let path = write_png(&dir, "wide.png", MAX_GPU_DIM + 500, 10);
-        let px = decode(&path).expect("decode");
-        assert_eq!(px.width, MAX_GPU_DIM);
-        assert!(px.height >= 1 && px.height <= 10);
-        assert_eq!(px.data.len() as u32, px.width * px.height * 4);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn non_image_file_is_an_error() {
-        let dir = scratch("bad");
-        let path = dir.join("notimage.txt");
-        std::fs::write(&path, b"hello").unwrap();
-        assert!(decode(&path.to_string_lossy()).is_err());
-        assert!(decode(&dir.join("missing.png").to_string_lossy()).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
 
 

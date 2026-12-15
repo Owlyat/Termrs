@@ -60,30 +60,4 @@ pub fn split_args(input: &str) -> Vec<String> {
     result
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn splits_flat_words() {
-        let p = parse_input("1 2 3\nhello world ___ ___\n");
-        assert_eq!(p.lines.len(), 2);
-        assert_eq!(p.words, vec!["1", "2", "3", "hello", "world", "___", "___"]);
-    }
-
-    #[test]
-    fn keeps_quoted_span() {
-        assert_eq!(split_args(r#"a "b c" d"#), vec!["a", r#""b c""#, "d"]);
-    }
-
-    #[test]
-    fn nul_is_line_break_not_part_of_word() {
-        // `grep -z/--null-data` emits `match\0`; the NUL must not
-        // stick to the word (it would break process spawning).
-        let p = parse_input("https://example.com/one-piece\0");
-        assert_eq!(p.words, vec!["https://example.com/one-piece"]);
-        assert_eq!(p.lines, vec!["https://example.com/one-piece"]);
-        let p = parse_input("a\0b\0");
-        assert_eq!(p.words, vec!["a", "b"]);
-    }
-}

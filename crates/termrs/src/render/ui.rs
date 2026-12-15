@@ -360,7 +360,7 @@ const FULL_BLOCK: &str = "█";
 /// `REVERSED` is consumed (the swap is baked into the fill); other
 /// modifiers are kept. Half blocks (`▀`/`▄`) still need two colors per cell
 /// and are intentionally left for the font path.
-fn normalize_block_cells(
+pub(crate) fn normalize_block_cells(
     buf: &mut ratatui::buffer::Buffer,
     area: Rect,
     theme: crate::config::ThemeColors,
@@ -397,7 +397,7 @@ fn normalize_block_cells(
 /// writes it (plus combining diacritics) where it wants an image; the image
 /// itself is drawn as a GPU texture by the post-process pass, so the font
 /// must not also paint a missing-glyph box there.
-const PLACEHOLDER: char = '\u{10EEEE}';
+pub(crate) const PLACEHOLDER: char = '\u{10EEEE}';
 
 /// Blank kitty graphics placeholder cells over `area` (see [`PLACEHOLDER`]).
 fn normalize_placeholder_cells(buf: &mut ratatui::buffer::Buffer, area: Rect) {
@@ -423,7 +423,7 @@ fn normalize_placeholder_cells(buf: &mut ratatui::buffer::Buffer, area: Rect) {
 const BRAILLE_DOT_FILL: f32 = 0.85;
 
 /// Braille dot `bit` (0..=7) to its `(column, row)` inside the 2×4 cell.
-fn braille_dot_cell(bit: u8) -> (u8, u8) {
+pub(crate) fn braille_dot_cell(bit: u8) -> (u8, u8) {
     match bit {
         0 => (0, 0),
         1 => (0, 1),
@@ -500,7 +500,7 @@ fn indexed_rgb(i: u8) -> [u8; 3] {
 }
 
 /// sRGB bytes to linear RGBA (the sRGB surface re-encodes on write).
-fn srgb_to_linear(rgb: [u8; 3]) -> [f32; 4] {
+pub(crate) fn srgb_to_linear(rgb: [u8; 3]) -> [f32; 4] {
     let f = |v: u8| {
         let c = v as f32 / 255.0;
         if c <= 0.04045 {
@@ -519,7 +519,7 @@ fn srgb_to_linear(rgb: [u8; 3]) -> [f32; 4] {
 /// between rows. Instead each set dot becomes a small quad, placed on the
 /// regular 2×4 sub-grid so the spacing is perfectly uniform in every
 /// direction. The font glyph is blanked so only the quads show.
-fn collect_braille(
+pub(crate) fn collect_braille(
     buf: &mut ratatui::buffer::Buffer,
     inner: Rect,
     area: Rect,
@@ -1388,6 +1388,4 @@ fn render_prompt(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-#[cfg(test)]
-#[path = "../test/ui_tests.rs"]
-mod tests;
+

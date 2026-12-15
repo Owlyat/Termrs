@@ -169,6 +169,4 @@ pub fn fill(template: &str, values: &[(String, String)]) -> String {
     out
 }
 
-#[cfg(test)]
-#[path = "../test/commands_db_tests.rs"]
-mod tests;
+

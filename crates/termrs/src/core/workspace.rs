@@ -76,7 +76,7 @@ impl Node {
     /// Replace leaf `target` with `replacement`. True when replaced.
     /// No clone: `contains` steers `replacement` (by value) to the side
     /// that holds `target`, so the move happens exactly once.
-    fn replace(&mut self, target: usize, replacement: Node) -> bool {
+    pub(crate) fn replace(&mut self, target: usize, replacement: Node) -> bool {
         match self {
             Node::Pane(id) if *id == target => {
                 *self = replacement;
@@ -96,7 +96,7 @@ impl Node {
     /// Remove leaf `target`; collapses the parent split onto the surviving
     /// side. Returns true when found. Caller checks `is_empty_opt` for the
     /// last-pane-removed case.
-    fn remove(node: &mut Option<Node>, target: usize) -> bool {
+    pub(crate) fn remove(node: &mut Option<Node>, target: usize) -> bool {
         match node {
             None => false,
             Some(Node::Pane(id)) if *id == target => {
@@ -159,7 +159,7 @@ impl Node {
         }
     }
 
-    fn is_empty_opt(opt: &Option<Node>) -> bool {
+    pub(crate) fn is_empty_opt(opt: &Option<Node>) -> bool {
         opt.is_none()
     }
 
@@ -229,11 +229,11 @@ impl Node {
 /// Remaining `Node` recursion (`from_layout`, `replace`, `remove`,
 /// `tree_layout`) is therefore bounded by this cap at load plus one level
 /// per interactive split at runtime (human-rate: not a stack risk).
-const MAX_LAYOUT_DEPTH: usize = 32;
+pub(crate) const MAX_LAYOUT_DEPTH: usize = 32;
 
 /// Nesting depth of a saved tree (`Pane` = 0, each `Split` adds one).
 /// Iterative (explicit stack) so the validator itself cannot overflow.
-fn layout_depth(layout: &TreeLayout) -> usize {
+pub(crate) fn layout_depth(layout: &TreeLayout) -> usize {
     let mut max = 0usize;
     let mut stack = vec![(layout, 0usize)];
     while let Some((node, depth)) = stack.pop() {
@@ -249,39 +249,39 @@ fn layout_depth(layout: &TreeLayout) -> usize {
 /// One named tab: split tree + panes + status for the inbox.
 pub struct Workspace {
     pub name: String,
-    panes: Vec<Pane>,
-    root: Option<Node>,
+    pub(crate) panes: Vec<Pane>,
+    pub(crate) root: Option<Node>,
     pub focused: usize,
     /// High-water mark for pane ids (actual allocation is global via
     /// [`alloc_pane_id`]; this only tracks compatibility).
-    next_id: usize,
+    pub(crate) next_id: usize,
     /// Last finished thing: tool result or exited shell. Shown in inbox.
     pub last_done: String,
     /// Total PTY bytes received (background activity indicator).
     pub activity: u64,
     /// Activity count last acknowledged (reset when workspace focused).
-    seen: u64,
+    pub(crate) seen: u64,
     /// Last drawn pane rects (pane id -> area), refreshed by ui every frame.
     /// Used for directional focus; empty until the first draw.
     /// While zoomed this holds only the maximized pane (what is on screen).
-    rects: HashMap<usize, Rect>,
+    pub(crate) rects: HashMap<usize, Rect>,
     /// Last fully-tiled pane rects, refreshed by ui every frame even while
     /// zoomed. Directional focus reads these so one keypress both restores
     /// a maximized pane and moves (zoomed draw rects alone have no neighbor
     /// geometry to work with).
-    tiled: HashMap<usize, Rect>,
+    pub(crate) tiled: HashMap<usize, Rect>,
     /// Maximized pane id: when `Some`, that pane takes the whole workspace
     /// area and the split tree is hidden (but kept, so unzoom restores it).
     /// View state only: never persisted to the layout file.
-    zoomed: Option<usize>,
+    pub(crate) zoomed: Option<usize>,
     /// Monotonic focus clock + last-seen tick per pane. Directional focus
     /// is geometry-first, but ties (e.g. two stacked panes west of a full
     /// height pane) break toward the most recently focused candidate so
     /// Right-then-Left returns to where you came from.
-    focus_seq: u64,
-    last_seen: HashMap<usize, u64>,
+    pub(crate) focus_seq: u64,
+    pub(crate) last_seen: HashMap<usize, u64>,
     /// Nudges the UI thread whenever a pane delivers output.
-    wake: Sender<()>,
+    pub(crate) wake: Sender<()>,
 }
 
 impl Workspace {
@@ -773,6 +773,4 @@ fn root_single(root: &Node) -> usize {
     }
 }
 
-#[cfg(test)]
-#[path = "../test/workspace_tests.rs"]
-mod tests;
+

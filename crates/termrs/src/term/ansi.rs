@@ -86,7 +86,7 @@ pub fn extract_osc7_dirs(input: &str) -> Vec<std::path::PathBuf> {
 /// Turn an OSC 7 payload (`file://host/path`, percent-encoded) into a path.
 /// Remote hosts are kept as-is (callers filter with `is_dir`); a lone path
 /// without the `file://` scheme is accepted too for lenient emitters.
-fn osc7_uri_to_path(payload: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn osc7_uri_to_path(payload: &str) -> Option<std::path::PathBuf> {
     let rest = payload.strip_prefix("file://").unwrap_or(payload);
     // Split `host/path`: the first `/` ends the host part.
     let path = {
@@ -112,7 +112,7 @@ fn osc7_uri_to_path(payload: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Decode `%XX` sequences; lone/invalid `%` is kept literally.
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -213,6 +213,4 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
     }
 }
 
-#[cfg(test)]
-#[path = "../test/ansi_tests.rs"]
-mod tests;
+

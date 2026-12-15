@@ -7,8 +7,15 @@
 //! (all words), `$lineN` / `${lineN}` (+ `_` + upper variants,
 //! case-insensitive), `$$` = literal `$`.
 //!
-//! Unknown `%NAME%` / `$NAME` pass through untouched so child
-//! shell still expands real env vars.
+//! Unknown `%NAME%` / `$NAME` are rewritten to the host shell's syntax so
+//! the same template works on both platforms:
+//!
+//! * Windows: `$HOME` / `${HOME}` -> `%USERPROFILE%`, `$PATH` -> `%PATH%`
+//! * Unix: `%USERPROFILE%` -> `$HOME`, `%PATH%` -> `$PATH`
+//!
+//! Common cross-platform names are aliased (HOME/USERPROFILE,
+//! USER/USERNAME, TMPDIR/TEMP, PWD/CD, ...). Names already written in the
+//! host syntax stay untouched for the child shell to expand.
 
 use crate::parse::Parsed;
 
@@ -51,6 +58,11 @@ pub fn substitute_arg_with_stdin(template: &str, data: &Parsed, stdin: &[u8]) ->
                 i = next;
                 continue;
             }
+            if let Some((repl, next)) = translate_batch(template, i) {
+                out.push_str(&repl);
+                i = next;
+                continue;
+            }
             out.push('%');
             i += 1;
         } else if c == '$' {
@@ -66,6 +78,11 @@ pub fn substitute_arg_with_stdin(template: &str, data: &Parsed, stdin: &[u8]) ->
                     continue;
                 }
                 out.push_str(&repl.0);
+                i = next;
+                continue;
+            }
+            if let Some((repl, next)) = translate_unix(template, i) {
+                out.push_str(&repl);
                 i = next;
                 continue;
             }
@@ -106,7 +123,7 @@ pub fn substitute_args_with_stdin(
 
 /// If `s[next..]` starts with `=(`, find the matching `)` (quote- and
 /// depth-aware) and return (inner command, offset after `)`).
-fn try_transform_suffix(s: &str, next: usize) -> Option<(String, usize)> {
+pub(crate) fn try_transform_suffix(s: &str, next: usize) -> Option<(String, usize)> {
     // Compare bytes: `s[next..next + 2]` panics when `next + 2` lands inside a
     // multi-byte character (`'$1日本'`).
     if !s.as_bytes().get(next..)?.starts_with(b"=(") {
@@ -118,7 +135,7 @@ fn try_transform_suffix(s: &str, next: usize) -> Option<(String, usize)> {
 /// Extract `( ... )` starting at byte offset `open` (which must be `(`).
 /// Parens inside single/double quotes are ignored, `(` increments depth.
 /// Returns (inner text without outer parens, offset just after `)`).
-fn extract_paren(s: &str, open: usize) -> Option<(String, usize)> {
+pub(crate) fn extract_paren(s: &str, open: usize) -> Option<(String, usize)> {
     debug_assert_eq!(&s[open..open + 1], "(");
     let b = s.as_bytes();
     let mut depth = 0usize;
@@ -186,7 +203,7 @@ fn extract_paren(s: &str, open: usize) -> Option<(String, usize)> {
 /// `$*` / ... resolve from `data` like in the outer template. Unknown
 /// `%NAME%` / `$NAME` pass through for the child shell. One level only:
 /// the result is never re-scanned for further `=(...)` transforms.
-fn expand_inner(cmd: &str, data: &Parsed) -> String {
+pub(crate) fn expand_inner(cmd: &str, data: &Parsed) -> String {
     let all = data.words.join(" ");
     let b = cmd.as_bytes();
     let mut out = String::with_capacity(cmd.len());
@@ -248,6 +265,9 @@ fn expand_inner(cmd: &str, data: &Parsed) -> String {
                 if let Some((repl, next)) = eat_unix(cmd, i, data, &all) {
                     out.push_str(&repl);
                     i = next;
+                } else if let Some((repl, next)) = translate_unix(cmd, i) {
+                    out.push_str(&repl);
+                    i = next;
                 } else {
                     out.push('$');
                     i += 1;
@@ -255,6 +275,9 @@ fn expand_inner(cmd: &str, data: &Parsed) -> String {
             }
             b'%' => {
                 if let Some((repl, next)) = eat_batch(cmd, i, data, &all) {
+                    out.push_str(&repl);
+                    i = next;
+                } else if let Some((repl, next)) = translate_batch(cmd, i) {
                     out.push_str(&repl);
                     i = next;
                 } else {
@@ -363,6 +386,148 @@ fn eat_unix(s: &str, i: usize, data: &Parsed, all: &str) -> Option<(String, usiz
     }
 }
 
+/// POSIX name paired with its usual Windows counterpart.
+///
+/// Only used when the template writes a name in the *other* platform's
+/// syntax (`$HOME` on Windows, `%USERPROFILE%` on Unix), so the child
+/// shell gets a name it can actually expand.
+const ENV_ALIASES: &[(&str, &str)] = &[
+    ("HOME", "USERPROFILE"),
+    ("USER", "USERNAME"),
+    ("LOGNAME", "USERNAME"),
+    ("SHELL", "COMSPEC"),
+    ("TMPDIR", "TEMP"),
+    ("HOSTNAME", "COMPUTERNAME"),
+    ("PWD", "CD"),
+    ("XDG_CONFIG_HOME", "APPDATA"),
+    ("XDG_DATA_HOME", "LOCALAPPDATA"),
+    ("XDG_CACHE_HOME", "LOCALAPPDATA"),
+    ("XDG_RUNTIME_DIR", "TEMP"),
+];
+
+/// Look up a cross-platform alias for `name` (case-insensitive).
+fn env_alias(name: &str) -> Option<(&'static str, &'static str)> {
+    ENV_ALIASES
+        .iter()
+        .copied()
+        .find(|&(posix, windows)| {
+            name.eq_ignore_ascii_case(posix) || name.eq_ignore_ascii_case(windows)
+        })
+}
+
+/// The name the host shell understands for `name`.
+#[cfg(target_os = "windows")]
+fn host_env_name(name: &str) -> &str {
+    env_alias(name).map_or(name, |(_, windows)| windows)
+}
+
+/// The name the host shell understands for `name`.
+#[cfg(not(target_os = "windows"))]
+fn host_env_name(name: &str) -> &str {
+    env_alias(name).map_or(name, |(posix, _)| posix)
+}
+
+/// True when `name` is a plain env-var name (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `line0`, `LINE_0`, ... look like piper's line placeholders even though
+/// [`parse_line_key`] rejects them; don't turn them into env vars.
+fn is_line_like(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    let Some(rest) = low.strip_prefix("line") else {
+        return false;
+    };
+    let digits = rest.strip_prefix('_').unwrap_or(rest);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Render an env reference in the host shell's syntax, or `None` when it
+/// already is host syntax (leave it for the child shell).
+fn env_ref(name: &str, style: EnvStyle) -> Option<String> {
+    // Only rewrite foreign syntax, and only when the name is known to the
+    // child's environment (or is a documented cross-platform alias). This
+    // leaves literal `%` text and never-set names untouched.
+    if env_alias(name).is_none() && std::env::var_os(name).is_none() {
+        return None;
+    }
+    let host = host_env_name(name);
+    #[cfg(target_os = "windows")]
+    {
+        if style == EnvStyle::Batch {
+            return None;
+        }
+        Some(format!("%{host}%"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if style != EnvStyle::Batch {
+            return None;
+        }
+        Some(format!("${host}"))
+    }
+}
+
+/// How an env reference was written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvStyle {
+    /// `$NAME`
+    Unix,
+    /// `${NAME}`
+    UnixBraced,
+    /// `%NAME%`
+    Batch,
+}
+
+/// Rewrite a foreign `%NAME%` reference (Unix host) to `$NAME`.
+fn translate_batch(s: &str, i: usize) -> Option<(String, usize)> {
+    let rest = &s[i..];
+    let b = rest.as_bytes();
+    if b.len() < 2 || b[1] == b'%' {
+        return None; // lone `%` or `%%` escape
+    }
+    let end = rest[1..].find('%')?;
+    let name = &rest[1..1 + end];
+    if !is_env_name(name) || is_line_like(name) {
+        return None;
+    }
+    env_ref(name, EnvStyle::Batch).map(|r| (r, i + 1 + end + 1))
+}
+
+/// Rewrite a foreign `$NAME` / `${NAME}` reference (Windows host) to `%NAME%`.
+fn translate_unix(s: &str, i: usize) -> Option<(String, usize)> {
+    let rest = &s[i..];
+    let b = rest.as_bytes();
+    if b.len() < 2 {
+        return None;
+    }
+    match b[1] {
+        b'{' => {
+            let close = rest[2..].find('}')?;
+            let name = &rest[2..2 + close];
+            if !is_env_name(name) || is_line_like(name) {
+                return None;
+            }
+            env_ref(name, EnvStyle::UnixBraced).map(|r| (r, i + 2 + close + 1))
+        }
+        c if (c as char).is_ascii_alphabetic() || c == b'_' => {
+            let mut j = 1;
+            while j < b.len() && ((b[j] as char).is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            let name = &rest[1..j];
+            if is_line_like(name) {
+                return None;
+            }
+            env_ref(name, EnvStyle::Unix).map(|r| (r, i + j))
+        }
+        _ => None,
+    }
+}
+
 /// Parse `lineN` / `line_N` (case-insensitive) -> 1-based N. `line0` is not a
 /// line (callers compute `N - 1`, which underflows for 0), so it passes through.
 fn parse_line_key(inner: &str) -> Option<usize> {
@@ -374,195 +539,4 @@ fn parse_line_key(inner: &str) -> Option<usize> {
     digits.parse().ok().filter(|&n| n >= 1)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn data() -> Parsed {
-        Parsed {
-            lines: vec!["1 2 3".into(), "hello world ___".into()],
-            words: vec!["1", "2", "3", "hello", "world", "___"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn batch_numbered_and_all() {
-        let d = data();
-        assert_eq!(substitute_arg("%1% %2% %6%", &d), "1 2 ___");
-        assert_eq!(substitute_arg("[%*%]", &d), "[1 2 3 hello world ___]");
-        assert_eq!(substitute_arg("%%%1%%%", &d), "%1%");
-    }
-
-    #[test]
-    fn batch_lines_case_insensitive() {
-        let d = data();
-        assert_eq!(substitute_arg("%line2%", &d), "hello world ___");
-        assert_eq!(substitute_arg("%LINE_1%", &d), "1 2 3");
-    }
-
-    #[test]
-    fn unix_numbered_and_all() {
-        let d = data();
-        assert_eq!(substitute_arg("$1-$2-$6", &d), "1-2-___");
-        assert_eq!(substitute_arg("${1} ${@} ${*}", &d), "1 1 2 3 hello world ___ 1 2 3 hello world ___");
-        assert_eq!(substitute_arg("$@ and $*", &d), "1 2 3 hello world ___ and 1 2 3 hello world ___");
-    }
-
-    #[test]
-    fn unix_lines_and_passthrough() {
-        let d = data();
-        assert_eq!(substitute_arg("$line2 ${LINE_1}", &d), "hello world ___ 1 2 3");
-        assert_eq!(substitute_arg("$HOME stays", &d), "$HOME stays");
-        assert_eq!(substitute_arg("%PATH% stays", &d), "%PATH% stays");
-        assert_eq!(substitute_arg("$$1", &d), "$1");
-    }
-
-    #[test]
-    fn missing_index_is_empty() {
-        let d = data();
-        assert_eq!(substitute_arg("[%9%][$9]", &d), "[][]");
-    }
-
-    /// Multi-byte text right after a placeholder used to panic in the `=(`
-    /// look-ahead (`s[next..next + 2]` not on a char boundary).
-    #[test]
-    fn multibyte_after_placeholder_does_not_panic() {
-        let d = data();
-        assert_eq!(substitute_arg("$1日本", &d), "1日本");
-        assert_eq!(substitute_arg("%1%€", &d), "1€");
-        assert_eq!(substitute_arg("$1a€", &d), "1a€");
-        assert_eq!(substitute_arg("$@é", &d), "1 2 3 hello world ___é");
-    }
-
-    /// `line0` is not a line: it must pass through, not underflow `n - 1`.
-    #[test]
-    fn line_zero_passes_through() {
-        let d = data();
-        assert_eq!(substitute_arg("$line0", &d), "$line0");
-        assert_eq!(substitute_arg("${line0}", &d), "${line0}");
-        assert_eq!(substitute_arg("%line0%", &d), "%line0%");
-    }
-
-    #[test]
-    fn bang_is_all_words_alias() {
-        let d = data();
-        assert_eq!(substitute_arg("$!", &d), "1 2 3 hello world ___");
-        assert_eq!(substitute_arg("${!}", &d), "1 2 3 hello world ___");
-        assert_eq!(substitute_arg("%!%", &d), "1 2 3 hello world ___");
-        assert_eq!(substitute_arg("echo $!", &d), "echo 1 2 3 hello world ___");
-    }
-
-    #[test]
-    fn paren_extraction_ignores_quotes_and_nesting() {
-        let s = "=(awk '{print $2}')";
-        assert_eq!(extract_paren(s, 1), Some(("awk '{print $2}'".into(), s.len())));
-        let s = "=(sed 's/(a)/(b)/')";
-        assert_eq!(
-            extract_paren(s, 1),
-            Some(("sed 's/(a)/(b)/'".into(), s.len()))
-        );
-        let s = "=(echo (hi))";
-        assert_eq!(extract_paren(s, 1), Some(("echo (hi)".into(), s.len())));
-        assert_eq!(extract_paren("=(unclosed", 1), None);
-        assert_eq!(
-            try_transform_suffix("$1=(cat)", 2),
-            Some(("cat".into(), "$1=(cat)".len()))
-        );
-        assert_eq!(try_transform_suffix("$1", 2), None);
-        // `$$` / `%%` escapes never carry a transform.
-        assert_eq!(
-            substitute_arg_with_stdin("$$=(cat)", &data(), b"in"),
-            "$=(cat)"
-        );
-    }
-
-    #[test]
-    fn transform_replaces_only_its_own_occurrence() {
-        // Portable stdin-echo: `cat` (unix) / `more` (windows).
-        #[cfg(target_os = "windows")]
-        const ECHO_STDIN: &str = "more";
-        #[cfg(not(target_os = "windows"))]
-        const ECHO_STDIN: &str = "cat";
-        let d = Parsed {
-            lines: vec!["hello hello".into()],
-            words: vec!["hello".into(), "hello".into()],
-        };
-        let tpl = format!("$1=({ECHO_STDIN})");
-        // First occurrence transformed (full stdin), second kept as word.
-        assert_eq!(
-            substitute_arg_with_stdin(&format!("{tpl} $1"), &d, b"hello hello\n"),
-            "hello hello hello"
-        );
-        // Inner `$2` must not be expanded by piper.
-        assert_eq!(
-            substitute_arg_with_stdin("$1=(echo hi)", &d, b"hello hello\n"),
-            "hi"
-        );
-        // Batch style too.
-        let tpl3 = format!("%1%=({ECHO_STDIN})");
-        assert_eq!(
-            substitute_arg_with_stdin(&format!("{tpl3} %1%"), &d, b"hello hello\n"),
-            "hello hello hello"
-        );
-        // Empty `()` -> empty, other occurrence untouched.
-        assert_eq!(
-            substitute_arg_with_stdin("$1=() $1", &d, b"hello hello\n"),
-            " hello"
-        );
-        // Unbalanced keeps placeholder value + literal rest.
-        assert_eq!(
-            substitute_arg_with_stdin("$1=(cat", &d, b"hello hello\n"),
-            "hello=(cat"
-        );
-    }
-
-    #[test]
-    fn inner_expands_bare_but_protects_single_quotes() {
-        let d = data(); // words: 1 2 3 hello world ___
-        // Bare placeholders resolve from the same piped input.
-        assert_eq!(expand_inner("kalk $1*5", &d), "kalk 1*5");
-        assert_eq!(expand_inner("echo $2 %3% $@", &d), "echo 2 3 1 2 3 hello world ___");
-        // Double-quoted placeholders expand too.
-        assert_eq!(expand_inner("echo \"$1\"", &d), "echo \"1\"");
-        // Single-quoted spans stay verbatim for the child shell.
-        assert_eq!(expand_inner("awk '{print $2}'", &d), "awk '{print $2}'");
-        assert_eq!(expand_inner("echo '$1' $1", &d), "echo '$1' 1");
-        // Unknown names pass through; escapes survive.
-        assert_eq!(expand_inner("echo $HOME %PATH%", &d), "echo $HOME %PATH%");
-        assert_eq!(expand_inner("echo \\$1", &d), "echo \\$1");
-    }
-
-    #[test]
-    fn transform_uses_expanded_inner() {
-        let d = Parsed {
-            lines: vec!["2".into(), "world".into()],
-            words: vec!["2".into(), "world".into()],
-        };
-        // Portable `echo`: inner `$1` is piper's word 1, not the shell's.
-        assert_eq!(
-            substitute_arg_with_stdin("$1=(echo VAL-$1)", &d, b"2\nworld\n"),
-            "VAL-2"
-        );
-        // The asking use case: sed script with a computed replacement.
-        assert_eq!(
-            substitute_arg_with_stdin("s/$1/\"$1=(echo VAL-$1)\"/g", &d, b"2\nworld\n"),
-            "s/2/\"VAL-2\"/g"
-        );
-        // Quoted inner placeholders are left for the child shell:
-        // `awk '{print $2}'` still sees awk's field 2.
-        #[cfg(not(target_os = "windows"))]
-        {
-            let a = Parsed {
-                lines: vec!["hello hello".into()],
-                words: vec!["hello".into(), "hello".into()],
-            };
-            assert_eq!(
-                substitute_arg_with_stdin("$1=(awk '{print $2}')", &a, b"hello hello\n"),
-                "hello"
-            );
-        }
-    }
-}

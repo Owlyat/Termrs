@@ -108,6 +108,8 @@ pub struct TermrsWindow {
     http_server: Option<crate::server::HttpServerHandle>,
     /// Address for the HTTP server (from --server flag).
     server_addr: Option<String>,
+    /// Command to type into the first shell (leftover CLI arguments).
+    initial_command: Option<String>,
     /// When the last window/user event arrived (drives the idle poll cadence).
     last_active: Instant,
     /// Fractional scroll lines from high-resolution wheel deltas, carried
@@ -123,13 +125,14 @@ pub fn run(
     config: Config,
     layout_path: Option<std::path::PathBuf>,
     server_addr: Option<&str>,
+    initial_command: Option<String>,
 ) -> Result<(), String> {
-    run_inner(config, layout_path, false, server_addr)
+    run_inner(config, layout_path, false, server_addr, initial_command)
 }
 
 /// Boot the window, render one frame, then exit. For smoke tests / CI.
 pub fn run_selftest(config: Config) -> Result<(), String> {
-    run_inner(config, None, true, None)
+    run_inner(config, None, true, None, None)
 }
 
 /// Shared event-loop driver for normal and self-test runs.
@@ -142,6 +145,7 @@ fn run_inner(
     layout_path: Option<std::path::PathBuf>,
     selftest: bool,
     server_addr: Option<&str>,
+    initial_command: Option<String>,
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -154,6 +158,7 @@ fn run_inner(
     let mut handler =
         TermrsWindow::with_selftest(config, layout_path, selftest, rt.handle().clone());
     handler.server_addr = server_addr.map(|s| s.to_string());
+    handler.initial_command = initial_command;
     handler.proxy = Some(event_loop.create_proxy());
     event_loop
         .run_app(&mut handler)
@@ -210,6 +215,7 @@ impl TermrsWindow {
             current_backdrop: None,
             http_server: None,
             server_addr: None,
+            initial_command: None,
             last_active: Instant::now(),
             wheel_accum: 0.0,
         }
@@ -254,6 +260,16 @@ impl TermrsWindow {
             )
             .with_regular_fonts([font])
             .with_fonts(fallbacks)
+            // Skip the GL/EGL backend: on X11 without DRI3 Mesa probes EGL,
+            // prints "MESA-EGL: warning: DRI3 error: Could not get DRI3
+            // device" and then falls back anyway. PRIMARY keeps Vulkan on
+            // Linux, DX12/Metal elsewhere.
+            .with_instance(ratatui_wgpu::wgpu::Instance::new(
+                &ratatui_wgpu::wgpu::InstanceDescriptor {
+                    backends: ratatui_wgpu::wgpu::Backends::PRIMARY,
+                    ..Default::default()
+                },
+            ))
             .with_width_and_height(Dimensions { width, height })
             .with_font_size_px(scaled_font_px(font_size, window.scale_factor()))
             .with_fg_color(ratatui::style::Color::Rgb(
@@ -399,11 +415,21 @@ impl TermrsWindow {
         if self.window.is_some() {
             return Ok(());
         }
-        let attrs = Window::default_attributes()
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
             .with_title("termrs")
             .with_inner_size(LogicalSize::new(1280.0, 800.0))
             .with_decorations(self.config.window.decorations)
-            .with_transparent(self.config.window.transparent);
+            .with_transparent(self.config.window.transparent)
+            .with_window_icon(crate::icon::window_icon());
+        // Pin WM_CLASS to "termrs" on X11. Without this winit falls back to
+        // its generic name, so openbox rules, run-or-rise and xdotool cannot
+        // find the window reliably.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = attrs.with_name("termrs", "termrs");
+        }
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -492,7 +518,7 @@ impl TermrsWindow {
                 log::warn!("server mode: cannot lock cwd {}: {e}", cwd.display());
             }
         }
-        let mut app = App::new(
+        let mut app = App::new_with_initial(
             self.config.clone(),
             self.layout_path.clone(),
             &self.rt,
@@ -500,6 +526,7 @@ impl TermrsWindow {
             Some(ipc),
             http_server,
             server_mode,
+            self.initial_command.clone(),
         )?;
         // Share one braille dot buffer between the UI (writer) and the GPU
         // post-processor (reader).
@@ -1237,7 +1264,7 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
 /// lines to scroll now, keeping the remainder for the next event. Touchpads
 /// report deltas of a fraction of a line, which must add up instead of
 /// rounding to zero on every event.
-fn take_whole_lines(accum: &mut f32, lines: f32) -> i32 {
+pub(crate) fn take_whole_lines(accum: &mut f32, lines: f32) -> i32 {
     *accum += lines;
     let whole = accum.trunc();
     *accum -= whole;
@@ -1250,7 +1277,7 @@ fn take_whole_lines(accum: &mut f32, lines: f32) -> i32 {
 /// `font_size` in the config is a logical size (points), like WezTerm's; the
 /// backend rasterizes into a physical-pixel surface. Without the scale factor
 /// the text renders at half size on a 200% display.
-fn scaled_font_px(font_size: u32, scale_factor: f64) -> u32 {
+pub(crate) fn scaled_font_px(font_size: u32, scale_factor: f64) -> u32 {
     let logical = font_size.max(crate::config::MIN_FONT_SIZE);
     let px = (f64::from(logical) * scale_factor).round();
     // A bogus scale factor must not ask for a zero or absurd glyph.
@@ -1275,43 +1302,6 @@ fn mods_from(m: ModifiersState) -> Mods {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{scaled_font_px, take_whole_lines};
 
-    /// Glyph height follows the display DPI, with sane bounds.
-    #[test]
-    fn font_size_scales_with_dpi() {
-        assert_eq!(scaled_font_px(16, 1.0), 16);
-        assert_eq!(scaled_font_px(16, 1.5), 24);
-        assert_eq!(scaled_font_px(16, 2.0), 32);
-        assert_eq!(scaled_font_px(16, 1.25), 20);
-        // Broken factors clamp instead of producing 0 or a gigantic glyph.
-        assert_eq!(scaled_font_px(16, 0.0), crate::config::MIN_FONT_SIZE);
-        assert_eq!(scaled_font_px(16, f64::NAN), crate::config::MIN_FONT_SIZE);
-        assert_eq!(scaled_font_px(16, 100.0), crate::config::MAX_FONT_SIZE * 4);
-        // Zero/garbage logical sizes get the minimum, not zero.
-        assert_eq!(scaled_font_px(0, 1.0), crate::config::MIN_FONT_SIZE);
-    }
-
-    /// Fractional deltas accumulate across events instead of flooring to 0.
-    #[test]
-    fn wheel_accumulates_fractional_lines() {
-        let mut acc = 0.0;
-        // 8 pixel-scroll events of 0.25 lines = 2 whole lines.
-        let mut total = 0;
-        for _ in 0..8 {
-            total += take_whole_lines(&mut acc, 0.25);
-        }
-        assert_eq!(total, 2);
-        assert!(acc.abs() < 1e-6);
-        // A large delta keeps its remainder.
-        assert_eq!(take_whole_lines(&mut acc, 3.75), 3);
-        assert!((acc - 0.75).abs() < 1e-6);
-        // Reverse direction cancels the carried remainder.
-        assert_eq!(take_whole_lines(&mut acc, -0.75), 0);
-        assert!(acc.abs() < 1e-6);
-    }
-}
 
 

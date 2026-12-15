@@ -131,7 +131,7 @@ pub fn encode_wheel(up: bool, col: u16, row: u16, mods: Mods, encoding: MouseEnc
 
 /// Shared report builder: `button` is the xterm code (3 = release/none),
 /// `release` picks the `m` suffix (SGR), `motion` adds the 32 bit.
-fn encode(
+pub(crate) fn encode(
     button: u32,
     release: bool,
     motion: bool,
@@ -292,6 +292,4 @@ fn trim_url(raw: &str) -> &str {
     s
 }
 
-#[cfg(test)]
-#[path = "../test/mouse_tests.rs"]
-mod tests;
+

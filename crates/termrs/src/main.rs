@@ -50,6 +50,8 @@ mod kitty;
 mod scrollback;
 #[path = "render/window.rs"]
 mod window;
+#[path = "render/icon.rs"]
+mod icon;
 #[path = "render/ui.rs"]
 mod ui;
 #[path = "render/image_gpu.rs"]
@@ -129,6 +131,14 @@ struct Cli {
     /// Internal: marks this process as the detached master (skips re-spawn).
     #[arg(long, hide = true)]
     master: bool,
+    /// Directory to start in, or a command to run in the first pane.
+    ///
+    /// A single existing directory (also file:// URIs) becomes the current
+    /// working directory. Anything else is typed into the first shell after
+    /// it starts, which is how exo-open --launch TerminalEmulator passes the
+    /// "open terminal here" directory or a Terminal=true desktop entry.
+    #[arg(value_name = "DIR|COMMAND", trailing_var_arg = true)]
+    args: Vec<String>,
 }
 
 /// IPC subcommands (communicate with the running termrs instance).
@@ -207,10 +217,17 @@ fn main() -> std::process::ExitCode {
     if cli.debug || cfg!(debug_assertions) || cli.debug_dir.is_some() {
         init_file_logger(&cfg, cli.debug_dir.as_deref());
     }
+    let initial_command = match resolve_launch_args(&cli.args) {
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("termrs: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let result = if cli.selftest {
         window::run_selftest(cfg)
     } else {
-        window::run(cfg, cli.layout, cli.server.as_deref())
+        window::run(cfg, cli.layout, cli.server.as_deref(), initial_command)
     };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -261,6 +278,59 @@ fn run_cli(cmd: CliCommand) -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Interpret leftover command-line arguments the way a terminal emulator
+/// should when another program launches it:
+///
+/// - a single existing directory (or `file://` URI) becomes the shell's cwd;
+/// - anything else is a command line to type into the first pane.
+///
+/// `exo-open --launch TerminalEmulator` uses both forms: the directory for
+/// "Open Terminal Here", the command for `Terminal=true` desktop entries.
+fn resolve_launch_args(args: &[String]) -> Result<Option<String>, String> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    if args.len() == 1 {
+        if let Some(dir) = directory_argument(&args[0]) {
+            std::env::set_current_dir(&dir)
+                .map_err(|e| format!("cannot enter {}: {e}", dir.display()))?;
+            return Ok(None);
+        }
+    }
+    Ok(Some(args.join(" ")))
+}
+
+/// Return the argument as a directory path when it names one, stripping a
+/// `file://` scheme and percent-encoding first. Non-directories are commands.
+fn directory_argument(raw: &str) -> Option<std::path::PathBuf> {
+    let without_scheme = raw.strip_prefix("file://").unwrap_or(raw);
+    let decoded = percent_decode(without_scheme);
+    let path = std::path::PathBuf::from(decoded);
+    path.is_dir().then_some(path)
+}
+
+/// Decode `%XX` escapes (enough for `file://` URIs); invalid sequences are
+/// kept verbatim instead of failing.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Reattach to the parent console in release builds on Windows, where this
@@ -325,3 +395,9 @@ fn init_file_logger(cfg: &config::Config, debug_dir: Option<&std::path::Path>) {
     };
     logging::init(&path);
 }
+
+
+
+#[cfg(test)]
+#[path = "../../test/termrs/test.rs"]
+mod test;

@@ -47,11 +47,11 @@ const PROBE_CHARS: usize = 4000;
 /// Nudge fed back when the model repeats an already-answered query
 /// verbatim (small models echo the example every turn). Points it at the
 /// results above instead of burning another turn re-running.
-const REPEAT_NUDGE: &str = "\nTOOL RESULT: you already asked exactly that -- the answer is in the results above. Do NOT repeat queries; use what you have and reply with the next NEW query or the final answer.\n";
+pub(crate) const REPEAT_NUDGE: &str = "\nTOOL RESULT: you already asked exactly that -- the answer is in the results above. Do NOT repeat queries; use what you have and reply with the next NEW query or the final answer.\n";
 
 /// True when `sig` was already answered (records it otherwise), so exact
 /// repeats are nudged instead of re-executed.
-fn already_asked(seen: &mut Vec<String>, sig: String) -> bool {
+pub(crate) fn already_asked(seen: &mut Vec<String>, sig: String) -> bool {
     if seen.iter().any(|s| s == &sig) {
         true
     } else {
@@ -209,7 +209,7 @@ pub fn run_full(
 
 /// The last `keep` bytes of `s`, moved forward to the next char boundary so
 /// the slice never splits a multi-byte character.
-fn tail_on_boundary(s: &str, keep: usize) -> &str {
+pub(crate) fn tail_on_boundary(s: &str, keep: usize) -> &str {
     let mut cut = s.len().saturating_sub(keep);
     while !s.is_char_boundary(cut) {
         cut += 1;
@@ -222,7 +222,7 @@ fn tail_on_boundary(s: &str, keep: usize) -> &str {
 /// JSON query protocol (then only the environment line is added, so
 /// small-context models are not fed the same instructions twice).
 /// `saved_count` tells the model a database exists without listing it.
-fn build_system(lead_in: &str, saved_count: usize) -> String {
+pub(crate) fn build_system(lead_in: &str, saved_count: usize) -> String {
     let lower = lead_in.to_ascii_lowercase();
     let probe_aware = lower.contains("which") && lower.contains("action");
     let env = format!(
@@ -357,7 +357,7 @@ fn run_raw_inner(
 /// True when the CLI died from an OS exception (negative exit code on
 /// Windows, e.g. 0xC0000409 stack overrun) before printing anything.
 /// That signature means "crashed at startup", never "model said no".
-fn looks_like_startup_crash(
+pub(crate) fn looks_like_startup_crash(
     status: &Option<std::process::ExitStatus>,
     stdout: &[u8],
     stderr: &[u8],
@@ -373,7 +373,7 @@ fn looks_like_startup_crash(
 /// Transliterate to ASCII (`ü` → `u`, `—` → `--`, `…` → `...`).
 /// Fallback for CLIs whose argv handling crashes on non-ASCII bytes;
 /// only used for the single folded retry, never the first attempt.
-fn fold_to_ascii(s: &str) -> String {
+pub(crate) fn fold_to_ascii(s: &str) -> String {
     deunicode::deunicode(s)
 }
 
@@ -437,7 +437,7 @@ fn spawn_reader(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle
 
 /// One parsed AI turn: a context query or the final answer.
 #[derive(Debug, PartialEq, Eq)]
-enum Probe {
+pub(crate) enum Probe {
     /// `{"action":"db","query":"...","limit":10}` — search saved commands.
     Db { query: String, limit: usize },
     /// `{"action":"which","tools":[...]}` — check PATH for tools.
@@ -510,7 +510,7 @@ pub fn shell_directive(shell: &str) -> String {
 
 /// Classify one raw AI reply. JSON inside a fence is accepted; the `answer`
 /// fence wins over `answer` JSON; anything without a probe is [`Probe::Legacy`].
-fn parse_probe(raw: &str) -> Probe {
+pub(crate) fn parse_probe(raw: &str) -> Probe {
     let stripped = strip_cli_noise(raw);
     let raw = stripped.as_str();
     if let Some(cmd) = answer_fence(raw) {
@@ -704,10 +704,10 @@ fn is_help_flag(args: &str) -> bool {
 }
 
 /// Default rows returned for a `db` query without an explicit `limit`.
-const DEFAULT_DB_LIMIT: usize = 10;
+pub(crate) const DEFAULT_DB_LIMIT: usize = 10;
 
 /// Hard cap for a `db` `limit` (the model may ask for e.g. `"limit": 100`).
-const MAX_DB_LIMIT: usize = 100;
+pub(crate) const MAX_DB_LIMIT: usize = 100;
 
 /// Extract the search text for a `db` query: prefers `query`/`q`, else the
 /// shorthand key itself (`{"db":"git"}`), else empty (lists most-used).
@@ -769,7 +769,7 @@ pub fn search_saved<'a>(
 }
 
 /// Total matches for a query (before `limit`), for the RESULT header.
-fn count_saved_matches(saved: &[crate::commands_db::SavedCommand], query: &str) -> usize {
+pub(crate) fn count_saved_matches(saved: &[crate::commands_db::SavedCommand], query: &str) -> usize {
     let words: Vec<String> = query
         .split_whitespace()
         .map(|w| w.to_ascii_lowercase())
@@ -787,7 +787,7 @@ fn count_saved_matches(saved: &[crate::commands_db::SavedCommand], query: &str) 
 }
 
 /// Compact one-line-per-command rendering for the model. Empty when no hits.
-fn format_saved(hits: &[&crate::commands_db::SavedCommand]) -> String {
+pub(crate) fn format_saved(hits: &[&crate::commands_db::SavedCommand]) -> String {
     if hits.is_empty() {
         return "(no saved commands match)".to_string();
     }
@@ -889,7 +889,7 @@ fn json_single_to_double(s: &str) -> String {
 
 /// Contents of a fenced block whose opening tag names `answer`
 /// (```` ```answer ````, case-insensitive), cleaned to one line.
-fn answer_fence(s: &str) -> Option<String> {
+pub(crate) fn answer_fence(s: &str) -> Option<String> {
     let mut inside = false;
     let mut buf = String::new();
     for line in s.lines() {
@@ -931,7 +931,7 @@ fn answer_fence(s: &str) -> Option<String> {
 
 /// `which`-style report for `tools`: one `name: FOUND at <path>` /
 /// `name: MISSING` line each (PATH lookup, no shell needed).
-fn which_report(tools: &[String]) -> String {
+pub(crate) fn which_report(tools: &[String]) -> String {
     tools
         .iter()
         .take(20)
@@ -1007,7 +1007,7 @@ fn pathext() -> Vec<String> {
 /// `<tool> --help` then `man <tool>` elsewhere. The tool name is validated
 /// and resolved first; anything else is refused. Never panics; timeouts and
 /// failures are reported as text so the loop can continue.
-fn help_probe(tool: &str) -> String {
+pub(crate) fn help_probe(tool: &str) -> String {
     let tool = first_token(tool.trim());
     if !valid_tool_name(&tool) {
         return format!(
@@ -1054,7 +1054,7 @@ fn help_body_len(out: &str) -> usize {
 /// metacharacters and no path. Paths and leading dashes are refused because a
 /// probe *runs* `<tool> --help`: `./deploy.sh` (or `rm`) would execute the
 /// user's script instead of reading usage text.
-fn valid_tool_name(tool: &str) -> bool {
+pub(crate) fn valid_tool_name(tool: &str) -> bool {
     !tool.is_empty()
         && tool.len() <= 64
         && !tool.starts_with('-')
@@ -1101,7 +1101,7 @@ fn capture_help(line: &str) -> String {
 }
 
 /// Truncate to `max` chars (with marker), keeping output model-sized.
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
@@ -1111,7 +1111,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// Collapse all whitespace (including newlines) into single spaces, so a
 /// value can be embedded safely in a single shell argument.
-fn flatten(s: &str) -> String {
+pub(crate) fn flatten(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1129,7 +1129,7 @@ pub(crate) const QUESTION_ENV: &str = "TERMRS_AI_QUESTION";
 /// user ever sees the answer. `run_raw_inner` sets the variables.
 ///
 /// Returns the new line and whether any placeholder was present.
-fn apply_placeholders(line: &str, _prompt: &str, _question: &str) -> (String, bool) {
+pub(crate) fn apply_placeholders(line: &str, _prompt: &str, _question: &str) -> (String, bool) {
     let (line, a) = substitute_env_ref(line, "{prompt}", PROMPT_ENV);
     let (line, b) = substitute_env_ref(&line, "{question}", QUESTION_ENV);
     (line, a || b)
@@ -1138,7 +1138,7 @@ fn apply_placeholders(line: &str, _prompt: &str, _question: &str) -> (String, bo
 /// The shell's reference to environment variable `name`, quoted to stay one
 /// argument in every position. `ctx` says how the placeholder was quoted in
 /// the config so the reference fits inside it.
-fn env_ref(name: &str, ctx: QuoteCtx) -> String {
+pub(crate) fn env_ref(name: &str, ctx: QuoteCtx) -> String {
     #[cfg(windows)]
     {
         // `cmd` has no single-quote quoting: treat that as unquoted.
@@ -1160,7 +1160,7 @@ fn env_ref(name: &str, ctx: QuoteCtx) -> String {
 
 /// How the placeholder was surrounded in the config line.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum QuoteCtx {
+pub(crate) enum QuoteCtx {
     None,
     Double,
     Single,
@@ -1224,7 +1224,7 @@ pub(crate) fn substitute_placeholder(line: &str, placeholder: &str, value: &str)
 /// not split it (`C:\Users\PC MASTER RACE\tool.exe …`). Lines that already
 /// start with a quote, or whose first token is an existing file, are returned
 /// unchanged so shell syntax and quoting are preserved verbatim.
-fn fix_program_path(line: &str) -> String {
+pub(crate) fn fix_program_path(line: &str) -> String {
     let trimmed = line.trim_start();
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
         return line.to_string();
@@ -1280,7 +1280,7 @@ fn shell(command: &str) -> Command {
 /// first token is not an existing file, progressively rejoin tokens with
 /// spaces to recover a program path that itself contains spaces.
 /// Quote-aware whitespace split (no shell expansion).
-fn split_quoted(s: &str) -> Vec<String> {
+pub(crate) fn split_quoted(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -1323,7 +1323,7 @@ fn split_quoted(s: &str) -> Vec<String> {
 /// example as the model's query and it never sees the real reply. Echo lines
 /// are exactly the ones the legacy extractor already skips, so nothing that
 /// would have been a valid answer is lost.
-fn strip_prompt_echo(s: &str) -> String {
+pub(crate) fn strip_prompt_echo(s: &str) -> String {
     s.split_inclusive('\n')
         .filter(|line| {
             let start = line.trim_start();
@@ -1339,7 +1339,7 @@ fn strip_prompt_echo(s: &str) -> String {
 /// prompt's JSON examples, so a stray `{...}` there would be parsed as the
 /// model's query before the real answer is seen. Fixed literal markers, no
 /// regex needed; only the text after the last closing marker is kept.
-fn strip_reasoning(s: &str) -> String {
+pub(crate) fn strip_reasoning(s: &str) -> String {
     // (open, close) marker pairs. Templates differ, so cover the common
     // shapes; matching is case-sensitive because the markers are.
     const PAIRS: &[(&str, &str)] = &[
@@ -1448,6 +1448,4 @@ fn clean(line: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-#[cfg(test)]
-#[path = "../test/ai_tests.rs"]
-mod tests;
+

@@ -933,7 +933,7 @@ impl Config {
 
     /// Write defaults to `path` (creating parent dirs), unless it exists.
     /// Split out for tests so they never touch the real home directory.
-    fn bootstrap_default_at(path: &std::path::Path) -> Option<PathBuf> {
+    pub(crate) fn bootstrap_default_at(path: &std::path::Path) -> Option<PathBuf> {
         if path.is_file() {
             return Some(path.to_path_buf());
         }
@@ -1037,7 +1037,7 @@ pub fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<(
 
 /// Whether a trimmed TOML line is the `[general]` table header, tolerating a
 /// trailing comment (`[general] # main settings`).
-fn is_general_header(t: &str) -> bool {
+pub(crate) fn is_general_header(t: &str) -> bool {
     let Some(rest) = t.strip_prefix('[') else {
         return false;
     };
@@ -1053,7 +1053,7 @@ fn is_general_header(t: &str) -> bool {
 /// preserving everything else byte-for-byte: an existing line is replaced,
 /// otherwise the pair is inserted right after the `[general]` header (or a
 /// new section is appended when there is none).
-fn set_general_key(text: &str, key: &str, value: &str) -> String {
+pub(crate) fn set_general_key(text: &str, key: &str, value: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let trailing_newline = text.ends_with('\n');
     let mut general_at: Option<usize> = None;
@@ -1114,6 +1114,4 @@ fn join_lines(lines: &[String], trailing_newline: bool) -> String {
     out
 }
 
-#[cfg(test)]
-#[path = "../test/config_tests.rs"]
-mod tests;
+

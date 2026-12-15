@@ -160,6 +160,4 @@ impl LayoutFile {
     }
 }
 
-#[cfg(test)]
-#[path = "../test/layout_tests.rs"]
-mod tests;
+

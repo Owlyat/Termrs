@@ -25,7 +25,7 @@ pub struct FontSet {
 /// (font picker, hot-reload) used to leak a fresh copy every time — several
 /// MB, times up to six fallbacks. Keying on a content hash bounds the leak to
 /// distinct fonts instead of to load count.
-fn leak_cached(bytes: Vec<u8>) -> &'static [u8] {
+pub(crate) fn leak_cached(bytes: Vec<u8>) -> &'static [u8] {
     /// FNV-1a: cheap; a collision would only mean two fonts share a buffer.
     fn hash(bytes: &[u8]) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -109,7 +109,7 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
 /// shrinking the height raises `char_width()` to match the primary while the
 /// drawn glyphs stay the same size (and the ascender/descender scale together,
 /// so the baseline does not move).
-fn normalize_fallback_metrics(primary: &[u8], fallback: &mut [u8]) {
+pub(crate) fn normalize_fallback_metrics(primary: &[u8], fallback: &mut [u8]) {
     let Some(r) = advance_ratio(primary) else {
         return;
     };
@@ -144,7 +144,7 @@ fn normalize_fallback_metrics(primary: &[u8], fallback: &mut [u8]) {
 }
 
 /// `(advance('m'), height())` for a font, used for the cell-width ratio.
-fn advance_ratio(bytes: &[u8]) -> Option<(f32, f32)> {
+pub(crate) fn advance_ratio(bytes: &[u8]) -> Option<(f32, f32)> {
     let face = rustybuzz::Face::from_slice(bytes, 0)?;
     let gid = face.glyph_index('m')?;
     let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32;
@@ -525,7 +525,7 @@ fn walk_dir(
     }
 }
 /// Common monospace font locations, best first.
-fn candidates() -> Vec<std::path::PathBuf> {
+pub(crate) fn candidates() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut push = |p: &str| out.push(std::path::PathBuf::from(p));
     #[cfg(windows)]
@@ -574,12 +574,12 @@ pub fn fallback_paths(configured: &[String]) -> Vec<std::path::PathBuf> {
 }
 /// Cap on auto-loaded fallback fonts: bounds the one-time leak (~MBs per
 /// file) while covering Nerd icons, symbols, emoji and braille.
-const MAX_AUTO_FALLBACKS: usize = 6;
+pub(crate) const MAX_AUTO_FALLBACKS: usize = 6;
 
 /// Collect automatic fallback bytes: every readable candidate, monospace
 /// files first. Unparseable-but-readable files still load last (the backend
 /// skips files it cannot parse, and they may still carry glyphs).
-fn collect_auto_fallbacks(paths: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
+pub(crate) fn collect_auto_fallbacks(paths: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
     let mut mono = Vec::new();
     let mut rest = Vec::new();
     for path in paths {
@@ -602,7 +602,7 @@ fn collect_auto_fallbacks(paths: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
 }
 
 /// Glyph-fallback fonts: Nerd Font icons / symbol coverage.
-fn fallback_candidates() -> Vec<std::path::PathBuf> {
+pub(crate) fn fallback_candidates() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut push = |p: &str| out.push(std::path::PathBuf::from(p));
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -631,6 +631,4 @@ fn fallback_candidates() -> Vec<std::path::PathBuf> {
     out
 }
 
-#[cfg(test)]
-#[path = "../test/font_tests.rs"]
-mod tests;
+

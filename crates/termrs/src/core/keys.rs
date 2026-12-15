@@ -141,7 +141,7 @@ pub fn parse(spec: &str) -> Option<Binding> {
 }
 
 /// Single key token -> [`Key`].
-fn parse_key(key: &str) -> Option<Key> {
+pub(crate) fn parse_key(key: &str) -> Option<Key> {
     match key {
         "enter" | "return" => Some(Key::Enter),
         "esc" | "escape" => Some(Key::Esc),
@@ -374,7 +374,7 @@ fn encode_char(c: char, ctrl: bool, alt: bool, text: Option<&str>, out: &mut Vec
 }
 
 /// `ctrl+a` -> 0x01 ... `ctrl+z` -> 0x1a; `ctrl+space` -> 0x00.
-fn ctrl_byte(c: char) -> Option<u8> {
+pub(crate) fn ctrl_byte(c: char) -> Option<u8> {
     match c {
         ' ' => Some(0x00),
         'a'..='z' => Some((c as u8) - b'a' + 1),
@@ -502,7 +502,7 @@ fn control_key_state(mods: Mods) -> u32 {
 /// the shell. Alt+Tab is the window-switch combo: Windows delivers the Tab
 /// press to the app before stealing focus, and the stray `\t` would land in
 /// the shell's input line.
-fn is_os_shortcut(key: &WinitKey, mods: Mods) -> bool {
+pub(crate) fn is_os_shortcut(key: &WinitKey, mods: Mods) -> bool {
     matches!(key, WinitKey::Named(NamedKey::Tab)) && mods.contains(Mods::ALT)
 }
 
@@ -513,7 +513,7 @@ fn is_os_shortcut(key: &WinitKey, mods: Mods) -> bool {
 /// two characters instead of the one the OS composed. AltGr combos carry
 /// ALT/CONTROL and keep their modifier-free fallback, so this only fires for
 /// a bare accent key.
-fn is_dead_key(logical: &WinitKey, text: Option<&str>, mods: Mods) -> bool {
+pub(crate) fn is_dead_key(logical: &WinitKey, text: Option<&str>, mods: Mods) -> bool {
     text.is_none()
         && !mods.contains(Mods::CONTROL)
         && !mods.contains(Mods::ALT)
@@ -526,7 +526,7 @@ fn is_dead_key(logical: &WinitKey, text: Option<&str>, mods: Mods) -> bool {
 /// still available in `without_modifiers`, so use it as a fallback instead of
 /// dropping the press; a resolvable logical key (including a real AltGr
 /// character) always wins.
-fn resolve_logical(logical: &WinitKey, without_modifiers: &WinitKey) -> WinitKey {
+pub(crate) fn resolve_logical(logical: &WinitKey, without_modifiers: &WinitKey) -> WinitKey {
     match logical {
         WinitKey::Unidentified(_) => without_modifiers.clone(),
         other => other.clone(),
@@ -616,7 +616,7 @@ pub fn from_winit(ev: &WinitKeyEvent, mods: Mods) -> Option<KeyPress> {
 /// Handles two platform quirks: `ctrl+letter` delivered as a C0 control
 /// character (with or without the CONTROL flag), and space delivered as a
 /// regular character. Returns `None` for nothing usable.
-fn classify_char(c: char, mods: Mods) -> Option<(Key, Mods)> {
+pub(crate) fn classify_char(c: char, mods: Mods) -> Option<(Key, Mods)> {
     if c == ' ' {
         return Some((Key::Space, mods));
     }
@@ -642,7 +642,7 @@ fn classify_char(c: char, mods: Mods) -> Option<(Key, Mods)> {
 /// Map a C0 control character to its letter (`U+000F` -> `o`), so bindings
 /// match no matter which representation the platform reports. Passes other
 /// characters through unchanged.
-fn control_to_letter(c: char) -> char {
+pub(crate) fn control_to_letter(c: char) -> char {
     let n = c as u32;
     if (0x01..=0x1a).contains(&n) {
         char::from_u32(n + 0x60).unwrap_or(c)
@@ -651,6 +651,4 @@ fn control_to_letter(c: char) -> char {
     }
 }
 
-#[cfg(test)]
-#[path = "../test/keys_tests.rs"]
-mod tests;
+

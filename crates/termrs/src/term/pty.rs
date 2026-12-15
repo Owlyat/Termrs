@@ -57,12 +57,12 @@ pub struct Pane {
     /// real window pixels on PTY resize (`None` until the first frame).
     cell_px: Option<(u32, u32)>,
     /// ANSI-stripped recent output (bounded), used for yanking.
-    capture: String,
+    pub(crate) capture: String,
     /// Start index in `capture` of the shell's last command output
     /// (used only when the shell emits no prompt markers).
     last_cmd: usize,
     /// Output offsets of OSC 133 prompt markers (shell integration).
-    markers: Vec<usize>,
+    pub(crate) markers: Vec<usize>,
     /// The line currently being typed, and the last submitted command line,
     /// so the shell's echo of the command can be dropped when yanking.
     input_line: String,
@@ -141,7 +141,7 @@ fn idle_backoff(consecutive_empty: u32) -> Duration {
 
 /// How the child shell spells a "print my cwd" command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellKind {
+pub(crate) enum ShellKind {
     Cmd,
     PowerShell,
     Posix,
@@ -162,13 +162,13 @@ const CMD_GAP: std::time::Duration = std::time::Duration::from_millis(100);
 /// ConPTY asks the terminal for the cursor position and blocks until it gets
 /// an answer. Without this reply the shell never prints a prompt, so typing
 /// appears broken.
-const DSR: &[u8] = b"\x1b[6n";
+pub(crate) const DSR: &[u8] = b"\x1b[6n";
 
 /// Generic device-status query (`CSI 5 n`): TUIs (e.g. `ratatui-image`'s
 /// capability probe) end their query burst with this and wait for *some*
 /// reply before giving up. Answer `CSI 0 n` ("OK, no malfunction") so the
 /// probe terminates instead of hanging until its timeout.
-const DSR_STATUS: &[u8] = b"\x1b[5n";
+pub(crate) const DSR_STATUS: &[u8] = b"\x1b[5n";
 const DSR_STATUS_REPLY: &[u8] = b"\x1b[0n";
 
 /// Cell-size query (`CSI 16 t`, XTWINOPS): reports one character cell in
@@ -176,7 +176,7 @@ const DSR_STATUS_REPLY: &[u8] = b"\x1b[0n";
 /// `Picker::from_query_stdio`) need this for a correct halfblock aspect;
 /// without it they fall back to a guessed 10x20 cell and images look
 /// stretched on top of being cell-based.
-const CELL_SIZE: &[u8] = b"\x1b[16t";
+pub(crate) const CELL_SIZE: &[u8] = b"\x1b[16t";
 
 /// Primary device-attributes request (`CSI 0 c` / `CSI c`, DA1). TUIs (yazi)
 /// probe with this and stop waiting once it is answered. The reply advertises
@@ -199,12 +199,12 @@ const BG_QUERY: &[u8] = b"\x1b]11;?";
 /// ConPTY asks the terminal to switch keyboard input into `win32-input-mode`
 /// on startup (`CSI ? 9001 h` / `l`). Honouring it is what preserves key-up
 /// events; without it a hosted console app never sees a key release.
-const WIN32_INPUT_ON: &[u8] = b"\x1b[?9001h";
-const WIN32_INPUT_OFF: &[u8] = b"\x1b[?9001l";
+pub(crate) const WIN32_INPUT_ON: &[u8] = b"\x1b[?9001h";
+pub(crate) const WIN32_INPUT_OFF: &[u8] = b"\x1b[?9001l";
 
 /// Bytes kept across chunks so a query split over two reads is still seen.
 /// Longest sequence is `WIN32_INPUT_ON` (8 bytes); keep a little more.
-const QUERY_TAIL_KEEP: usize = 12;
+pub(crate) const QUERY_TAIL_KEEP: usize = 12;
 
 /// Background assumed before the app pushes the resolved theme (`[theme]
 /// background`, default `#101014`). Only used for the first frames' capability
@@ -976,7 +976,7 @@ impl Pane {
     }
 
     /// Scan freshly received text for a cwd marker reply.
-    fn parse_cwd(&mut self, text: &str) {
+    pub(crate) fn parse_cwd(&mut self, text: &str) {
         for line in text.lines() {
             let Some(idx) = line.find(CWD_MARK) else {
                 continue;
@@ -1374,7 +1374,7 @@ fn count_from(data: &[u8], needle: &[u8], skip: usize) -> usize {
 /// ignoring any that end within the first `skip` bytes (already-seen tail).
 /// Pure helper so the scanning is unit-testable without a live PTY.
 // §7 Pure helpers (no pane state): query scanning, paste, prompt heuristics.
-fn count_queries(data: &[u8], skip: usize) -> (usize, usize, usize) {
+pub(crate) fn count_queries(data: &[u8], skip: usize) -> (usize, usize, usize) {
     (
         count_from(data, DSR, skip),
         count_from(data, DSR_STATUS, skip),
@@ -1385,24 +1385,24 @@ fn count_queries(data: &[u8], skip: usize) -> (usize, usize, usize) {
 /// Capability queries handled on top of the cursor/status/cell trio, with the
 /// last `DECSET 2031` state seen (`None` when the toggle never appears).
 #[derive(Default, Clone, Copy)]
-struct Reports {
-    da1: usize,
-    color_scheme: usize,
-    bg: usize,
-    scheme_updates: Option<bool>,
+pub(crate) struct Reports {
+    pub(crate) da1: usize,
+    pub(crate) color_scheme: usize,
+    pub(crate) bg: usize,
+    pub(crate) scheme_updates: Option<bool>,
 }
 
 impl Reports {
     /// Whether any counted query was present (the mode toggle is state, not a
     /// one-shot reply, so it is excluded).
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.da1 == 0 && self.color_scheme == 0 && self.bg == 0
     }
 }
 
 /// Count the capability queries in `data` (companion to `count_queries`),
 /// ignoring any that end within the first `skip` bytes.
-fn count_reports(data: &[u8], skip: usize) -> Reports {
+pub(crate) fn count_reports(data: &[u8], skip: usize) -> Reports {
     Reports {
         da1: count_from(data, DA1, skip) + count_from(data, DA1_BARE, skip),
         color_scheme: count_from(data, COLOR_SCHEME_QUERY, skip),
@@ -1418,7 +1418,7 @@ fn count_reports(data: &[u8], skip: usize) -> Reports {
 
 /// Whether an sRGB background reads as light. Relative luminance (ITU-R
 /// BT.709) above `0.6` matches the usual terminal auto dark/light heuristic.
-fn scheme_is_light([r, g, b]: [u8; 3]) -> bool {
+pub(crate) fn scheme_is_light([r, g, b]: [u8; 3]) -> bool {
     let luma = r as f32 * 0.2627 + g as f32 * 0.6780 + b as f32 * 0.0593;
     luma / 255.0 > 0.6
 }
@@ -1426,7 +1426,7 @@ fn scheme_is_light([r, g, b]: [u8; 3]) -> bool {
 /// `CSI ? 997 ; Ps n` color-scheme report for a background (`Ps=1` dark,
 /// `Ps=2` light), the reply a real terminal pushes for `CSI ? 996 n` and
 /// `DECSET 2031`.
-fn scheme_report(bg: [u8; 3]) -> &'static str {
+pub(crate) fn scheme_report(bg: [u8; 3]) -> &'static str {
     if scheme_is_light(bg) {
         "\x1b[?997;2n"
     } else {
@@ -1436,12 +1436,12 @@ fn scheme_report(bg: [u8; 3]) -> &'static str {
 
 /// `OSC 11 ; rgb:RRRR/GGGG/BBBB ST` background report (each channel duplicated
 /// to a 16-bit value), the reply to the `OSC 11 ; ?` query.
-fn background_report([r, g, b]: [u8; 3]) -> String {
+pub(crate) fn background_report([r, g, b]: [u8; 3]) -> String {
     format!("\x1b]11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\")
 }
 
 /// Last index of `needle` in `hay` (`None` when absent).
-fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
     }
@@ -1449,7 +1449,7 @@ fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Mark pasted text with bracketed-paste markers when requested.
-fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+pub(crate) fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
         let mut buf = Vec::with_capacity(text.len() + 12);
         buf.extend_from_slice(b"\x1b[200~");
@@ -1464,7 +1464,7 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 /// Largest char-boundary index `<= i` (never panics, never splits UTF-8).
-fn char_floor(s: &str, mut i: usize) -> usize {
+pub(crate) fn char_floor(s: &str, mut i: usize) -> usize {
     if i > s.len() {
         i = s.len();
     }
@@ -1496,7 +1496,7 @@ fn char_tail(s: &str, keep: usize) -> String {
 /// open SMB to a host the output names — leaking the user's NTLM hash to an
 /// attacker who can print text in the pane, and blocking the UI thread for
 /// seconds. Such paths are never followed for cwd tracking.
-fn is_local_path(path: &std::path::Path) -> bool {
+pub(crate) fn is_local_path(path: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -1521,7 +1521,7 @@ fn is_local_path(path: &std::path::Path) -> bool {
 /// behind a PowerShell `PS ` prefix (`PS /home/u>`). Also matches a bracketed
 /// absolute path (`┖[F:\dir]`, Clink/oh-my-posh style). Pure function: callers
 /// check `is_dir` so prompt-like output never moves the tracked cwd.
-fn cwd_from_prompt_line(line: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn cwd_from_prompt_line(line: &str) -> Option<std::path::PathBuf> {
     let t = line.trim_end();
     if t.len() < 3 || t.len() > 512 {
         return None;
@@ -1624,7 +1624,7 @@ fn looks_like_dir(candidate: &str) -> bool {
 }
 
 /// Guess the shell flavour from the program name, to pick cwd-query syntax.
-fn detect_shell(prog: &str) -> ShellKind {
+pub(crate) fn detect_shell(prog: &str) -> ShellKind {
     let name = std::path::Path::new(prog)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1640,7 +1640,7 @@ fn detect_shell(prog: &str) -> ShellKind {
 }
 
 /// Everything after the first newline (the prompt/echo line).
-fn drop_first_line(s: &str) -> &str {
+pub(crate) fn drop_first_line(s: &str) -> &str {
     match s.find('\n') {
         Some(i) => &s[i + 1..],
         None => "",
@@ -1659,221 +1659,11 @@ fn promptish(line: &str) -> bool {
 
 // §8 Inline unit tests (live-PTy tests live in `test/pty_tests.rs`).
 
-#[cfg(test)]
-mod win32_mode_tests {
-    use super::*;
 
-    /// The mode toggle is found wherever it appears (last wins), including a
-    /// sequence glued to other output.
-    #[test]
-    fn detects_win32_input_mode_toggle() {
-        assert_eq!(rfind(b"ab\x1b[?9001hcd", WIN32_INPUT_ON), Some(2));
-        assert_eq!(rfind(b"ab\x1b[?9001hcd", WIN32_INPUT_OFF), None);
-        assert_eq!(rfind(b"\x1b[?9001l", WIN32_INPUT_OFF), Some(0));
-        // Both present: the later one decides.
-        let mut both = b"\x1b[?9001h".to_vec();
-        both.extend_from_slice(b"\x1b[?9001l");
-        assert!(rfind(&both, WIN32_INPUT_OFF) > rfind(&both, WIN32_INPUT_ON));
-    }
-}
 
-#[cfg(test)]
-mod query_tests {
-    use super::{CELL_SIZE, DSR, DSR_STATUS, QUERY_TAIL_KEEP, background_report, count_queries, count_reports, scheme_is_light, scheme_report};
 
-    #[test]
-    fn counts_each_query_kind() {
-        // Cursor DSR, status DSR and cell-size side by side.
-        let mut burst = Vec::new();
-        burst.extend_from_slice(b"hello");
-        burst.extend_from_slice(DSR);
-        burst.extend_from_slice(DSR_STATUS);
-        burst.extend_from_slice(CELL_SIZE);
-        burst.extend_from_slice(DSR);
-        assert_eq!(count_queries(&burst, 0), (2, 1, 1));
-    }
 
-    #[test]
-    fn ignores_lookalikes_and_own_replies() {
-        // Our own replies must not re-trigger: CPR `ESC[5;1R` is not
-        // `ESC[5n`, and the cell reply `ESC[6;16;8t` is not `ESC[6n`.
-        assert_eq!(count_queries(b"\x1b[5;1R", 0), (0, 0, 0));
-        assert_eq!(count_queries(b"\x1b[6;16;8t", 0), (0, 0, 0));
-        assert_eq!(count_queries(b"\x1b[0n", 0), (0, 0, 0));
-        assert_eq!(count_queries(b"plain output", 0), (0, 0, 0));
-        assert_eq!(count_queries(b"\x1b[", 0), (0, 0, 0));
-    }
 
-    #[test]
-    fn split_query_survives_chunk_boundary() {
-        // `ESC[16t` split as `ESC[1` + `6t`: trailing tail + head rescan.
-        let (head, tail) = CELL_SIZE.split_at(3);
-        // First chunk alone: nothing complete yet.
-        assert_eq!(count_queries(head, 0), (0, 0, 0));
-        // Tail kept from the first chunk + second chunk completes it.
-        let keep = QUERY_TAIL_KEEP.min(head.len());
-        let mut joined = Vec::from(&head[head.len() - keep..]);
-        joined.extend_from_slice(tail);
-        assert_eq!(count_queries(&joined, keep), (0, 0, 1));
-    }
-
-    #[test]
-    fn query_inside_carried_tail_is_not_answered_twice() {
-        // A complete `ESC[6n` at the end of chunk 1 stays in the carried tail;
-        // scanning `tail + chunk 2` must not count it a second time.
-        let mut chunk1 = b"hello".to_vec();
-        chunk1.extend_from_slice(DSR);
-        let keep = QUERY_TAIL_KEEP.min(chunk1.len());
-        let tail = &chunk1[chunk1.len() - keep..];
-        assert_eq!(count_queries(&chunk1, 0), (1, 0, 0));
-        let mut scan = tail.to_vec();
-        scan.extend_from_slice(b"world");
-        assert_eq!(count_queries(&scan, tail.len()), (0, 0, 0));
-        // ...but a new query in chunk 2 still counts, even next to the old one.
-        scan.extend_from_slice(DSR);
-        assert_eq!(count_queries(&scan, tail.len()), (1, 0, 0));
-        // Capability reports follow the same rule.
-        let mut c = b"x\x1b[c".to_vec();
-        assert_eq!(count_reports(&c, 0).da1, 1);
-        c.extend_from_slice(b"y");
-        assert_eq!(count_reports(&c, 4).da1, 0);
-    }
-
-    #[test]
-    fn cell_reply_format_matches_xtwinops() {
-        // `CSI 16 t` answers `CSI 6 ; height ; width t`.
-        let (w, h) = (8u32, 16u32);
-        let report = format!("\x1b[6;{h};{w}t");
-        assert_eq!(report, "\x1b[6;16;8t");
-    }
-
-    #[test]
-    fn counts_capability_reports() {
-        // yazi's startup burst: DA1, color-scheme query, background query,
-        // then it enables scheme updates.
-        let mut burst = Vec::new();
-        burst.extend_from_slice(b"\x1b[0c");
-        burst.extend_from_slice(b"\x1b[?996n");
-        burst.extend_from_slice(b"\x1b]11;?\x07");
-        burst.extend_from_slice(b"\x1b[?2031h");
-        let r = count_reports(&burst, 0);
-        assert_eq!((r.da1, r.color_scheme, r.bg), (1, 1, 1));
-        assert_eq!(r.scheme_updates, Some(true));
-        assert!(!r.is_empty());
-    }
-
-    #[test]
-    fn bare_da1_and_toggle_off() {
-        let r = count_reports(b"\x1b[c\x1b[?2031l", 0);
-        assert_eq!(r.da1, 1);
-        assert_eq!(r.scheme_updates, Some(false));
-        assert!(!r.is_empty());
-        // The mode toggle alone is state, not a counted one-shot query.
-        assert!(count_reports(b"\x1b[?2031l", 0).is_empty());
-    }
-
-    #[test]
-    fn background_reports_are_capped_by_query_count() {
-        // Two `OSC 11` queries -> two answers; unrelated output counts none.
-        assert_eq!(count_reports(b"\x1b]11;?\x07\x1b]11;?\x1b\\", 0).bg, 2);
-        assert!(count_reports(b"just plain text", 0).is_empty());
-    }
-
-    #[test]
-    fn scheme_is_light_tracks_luminance() {
-        assert!(!scheme_is_light([0x10, 0x10, 0x14])); // default dark theme bg
-        assert!(scheme_is_light([0xff, 0xff, 0xff]));
-        assert!(scheme_is_light([0xfa, 0xfa, 0xfa]));
-        assert!(!scheme_is_light([0x28, 0x28, 0x28]));
-    }
-
-    #[test]
-    fn report_bytes_match_expected_protocol() {
-        // Dark background -> `CSI ? 997 ; 1 n`; light -> `; 2 n`.
-        assert_eq!(scheme_report([0x10, 0x10, 0x14]), "\x1b[?997;1n");
-        assert_eq!(scheme_report([0xff, 0xff, 0xff]), "\x1b[?997;2n");
-        // `OSC 11` duplicates each byte into a 16-bit channel, ST-terminated.
-        assert_eq!(
-            background_report([0x10, 0x10, 0x14]),
-            "\x1b]11;rgb:1010/1010/1414\x1b\\"
-        );
-        assert_eq!(background_report([0, 0, 0]), "\x1b]11;rgb:0000/0000/0000\x1b\\");
-    }
-}
-
-#[cfg(test)]
-mod yank_tests {
-    use super::drop_first_line;
-
-    #[test]
-    fn drops_prompt_and_echo_line() {
-        // Segment between two OSC markers: prompt line, then output.
-        assert_eq!(drop_first_line("PS> echo hi\nhi\n"), "hi\n");
-        assert_eq!(drop_first_line("no newline"), "");
-        assert_eq!(drop_first_line("a\nb"), "b");
-    }
-
-    #[test]
-    fn char_floor_never_splits_utf8() {
-        let s = "aé"; // 'é' is 2 bytes: boundaries 0,1,3
-        assert_eq!(super::char_floor(s, 2), 1);
-        assert_eq!(super::char_floor(s, 3), 3);
-        assert_eq!(super::char_floor(s, 99), 3);
-        assert_eq!(super::char_floor(s, 0), 0);
-    }
-
-    /// Prompt output naming a network share must not be probed with `is_dir`
-    /// (that opens SMB to the named host and leaks the user's credentials).
-    #[test]
-    fn network_paths_are_not_probed() {
-        use super::is_local_path;
-        assert!(is_local_path(std::path::Path::new("/home/u")));
-        if cfg!(windows) {
-            assert!(is_local_path(std::path::Path::new(r"F:\work")));
-            assert!(is_local_path(std::path::Path::new(r"C:\work")));
-            assert!(!is_local_path(std::path::Path::new(r"\\srv\share")));
-            assert!(!is_local_path(std::path::Path::new(r"\\?\UNC\srv\share")));
-        } else {
-            assert!(is_local_path(std::path::Path::new("/tmp")));
-            assert!(!is_local_path(std::path::Path::new("//srv/share")));
-        }
-    }
-
-    #[test]
-    fn detects_shell_flavour() {        use super::{ShellKind, detect_shell};
-        assert_eq!(detect_shell("C:\\Windows\\System32\\cmd.exe"), ShellKind::Cmd);
-        assert_eq!(detect_shell("pwsh"), ShellKind::PowerShell);
-        assert_eq!(detect_shell("/bin/bash"), ShellKind::Posix);
-    }
-
-    #[test]
-    fn prompt_line_parsing() {
-        use super::cwd_from_prompt_line;
-        let p = |s: &str| cwd_from_prompt_line(s).map(|p| p.to_string_lossy().into_owned());
-        // cmd, PowerShell, glued output, UNC.
-        assert_eq!(p("F:\\work>"), Some("F:\\work".into()));
-        assert_eq!(p("PS C:\\work>"), Some("C:\\work".into()));
-        assert_eq!(p("downloaded 100%C:\\work>"), Some("C:\\work".into()));
-        assert_eq!(p("\\\\srv\\share>"), Some("\\\\srv\\share".into()));
-        assert_eq!(p("PS /home/u>"), Some("/home/u".into()));
-        assert_eq!(p("C:/work>"), Some("C:/work".into()));
-        // Bracketed prompts (Clink/oh-my-posh): `┖[F:\dir]`.
-        assert_eq!(p("┖[F:\\work]"), Some("F:\\work".into()));
-        assert_eq!(p("[C:/work]"), Some("C:/work".into()));
-        assert_eq!(p("[\\\\srv\\share]"), Some("\\\\srv\\share".into()));
-        assert_eq!(p("┏[a][b][master ≢ ~5]"), None);
-        assert_eq!(p("[work]"), None);
-        assert_eq!(p("See [C:\\work]"), None);
-        // Not prompts: wrong terminator, relative, junk, bare markers.
-        assert_eq!(p("F:\\work$"), None);
-        assert_eq!(p("work>"), None);
-        assert_eq!(p(">"), None);
-        assert_eq!(p(""), None);
-        assert_eq!(p("\\\\srv>"), None);
-        assert_eq!(p("see /tmp>"), None);
-        assert_eq!(p("C:\\a|b>"), None);
-    }
-}
 
 /// Split `"prog arg1 arg2"`; empty -> platform default shell.
 fn split_shell(shell: &str) -> (String, Vec<String>) {
@@ -1888,7 +1678,7 @@ fn split_shell(shell: &str) -> (String, Vec<String>) {
 }
 
 /// Platform default shell.
-fn default_shell() -> String {
+pub(crate) fn default_shell() -> String {
     #[cfg(windows)]
     {
         std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
@@ -1899,6 +1689,4 @@ fn default_shell() -> String {
     }
 }
 
-#[cfg(test)]
-#[path = "../test/pty_tests.rs"]
-mod tests;
+

@@ -62,3 +62,7 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../test/lp/test.rs"]
+mod test;

@@ -1,4 +1,5 @@
 # Termrs
+![Termrs](./termrs.png)
 
 Termrs is a split-pane terminal emulator written in Rust. It opens its own
 native window (no external terminal needed), renders with
@@ -191,7 +192,9 @@ cargo clippy --workspace --all-targets
 cargo test --workspace
 ```
 
-Tests live next to the code under `crates/termrs/src/test/`.
+Unit tests are consolidated per crate under `crates/test/<crate>/test.rs`
+(e.g. `crates/test/termrs/test.rs`). Black-box CLI tests stay in
+`tests/cli_smoke.rs`.
 
 ## Status
 

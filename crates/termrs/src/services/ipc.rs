@@ -221,7 +221,7 @@ fn dispatch(cmd: IpcCommand, call_tx: &Sender<IpcCall>) -> Response {
 
 /// Serve one client: read a request line, run it, write one response line.
 /// Shared by the Windows pipe and Unix socket listeners.
-fn serve_connection<S: Read + Write>(stream: &mut S, call_tx: &Sender<IpcCall>) {
+pub(crate) fn serve_connection<S: Read + Write>(stream: &mut S, call_tx: &Sender<IpcCall>) {
     let mut line = String::new();
     {
         // Borrowed, length-capped reader: read-ahead stays inside `stream`'s
@@ -466,6 +466,4 @@ pub fn send_request(req: &Request) -> Result<Response, String> {
     Err(last_err.unwrap_or_else(|| "no running termrs instance found (is termrs running?)".into()))
 }
 
-#[cfg(test)]
-#[path = "../test/ipc_tests.rs"]
-mod tests;
+

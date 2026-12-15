@@ -79,7 +79,7 @@ pub enum ServerCommand {
 }
 
 /// `format=ansi` (case-insensitive) anywhere in a query string selects ANSI.
-fn query_has_ansi(query: &str) -> bool {
+pub(crate) fn query_has_ansi(query: &str) -> bool {
     query.split('&').any(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         k.eq_ignore_ascii_case("format") && v.trim().eq_ignore_ascii_case("ansi")
@@ -125,14 +125,14 @@ pub fn start_server(addr: &str) -> Result<HttpServerHandle, String> {
 }
 
 /// Whether `addr` (`host:port`) only listens on a loopback interface.
-fn binds_loopback_only(addr: &str) -> bool {
+pub(crate) fn binds_loopback_only(addr: &str) -> bool {
     let host = split_host(addr);
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Host part of a `host[:port]` / `[v6]:port` string.
-fn split_host(authority: &str) -> &str {
+pub(crate) fn split_host(authority: &str) -> &str {
     let authority = authority.trim();
     if let Some(rest) = authority.strip_prefix('[') {
         return rest.split(']').next().unwrap_or(rest);
@@ -150,7 +150,7 @@ fn split_host(authority: &str) -> &str {
 /// sends `Origin` on cross-origin requests (including simple `text/plain`
 /// POSTs that skip CORS preflight), and DNS rebinding keeps a hostname in
 /// `Host`; a legitimate local client sends neither.
-fn check_origin(origin: Option<&str>, host: Option<&str>) -> Result<(), &'static str> {
+pub(crate) fn check_origin(origin: Option<&str>, host: Option<&str>) -> Result<(), &'static str> {
     if origin.is_some() {
         return Err("browser requests are not allowed");
     }
@@ -300,120 +300,4 @@ fn route(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn format_ansi_is_detected_case_insensitively() {
-        assert!(query_has_ansi("format=ansi"));
-        assert!(query_has_ansi("foo=1&format=ANSI"));
-        assert!(query_has_ansi("format= ansi "));
-        assert!(!query_has_ansi(""));
-        assert!(!query_has_ansi("format=plain"));
-        assert!(!query_has_ansi("noformat=ansi"));
-    }
-
-    #[test]
-    fn browser_and_rebinding_requests_are_refused() {
-        // Local tools (curl, scripts) send no Origin and an IP/localhost Host.
-        assert!(check_origin(None, Some("127.0.0.1:12345")).is_ok());
-        assert!(check_origin(None, Some("localhost:80")).is_ok());
-        assert!(check_origin(None, Some("[::1]:80")).is_ok());
-        assert!(check_origin(None, Some("192.168.1.5:80")).is_ok());
-        assert!(check_origin(None, None).is_ok(), "HTTP/1.0 has no Host");
-        // Any Origin means a web page is driving the request (CSRF).
-        assert!(check_origin(Some("https://evil.example"), Some("127.0.0.1:1")).is_err());
-        assert!(check_origin(Some("null"), None).is_err());
-        // A hostname that merely resolves to loopback is DNS rebinding.
-        assert!(check_origin(None, Some("evil.example:80")).is_err());
-        assert!(check_origin(None, Some("127.0.0.1.evil.example")).is_err());
-    }
-
-    #[test]
-    fn host_splitting_handles_ports_and_ipv6() {
-        assert_eq!(split_host("example.com:80"), "example.com");
-        assert_eq!(split_host("example.com"), "example.com");
-        assert_eq!(split_host("[::1]:80"), "::1");
-        assert_eq!(split_host("::1"), "::1");
-        assert!(binds_loopback_only("127.0.0.1:9000"));
-        assert!(binds_loopback_only("localhost:9000"));
-        assert!(binds_loopback_only("[::1]:9000"));
-        assert!(!binds_loopback_only("0.0.0.0:9000"));
-        assert!(!binds_loopback_only("192.168.1.2:9000"));
-    }
-
-    /// End to end over a real socket: guards hold and replies are matched to
-    /// the request that asked, even with several in flight.
-    #[test]
-    fn serves_requests_and_blocks_browser_origins() {
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpStream;
-
-        // Pick a free port, then let the server bind it.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .expect("free port");
-        let handle = start_server(&format!("127.0.0.1:{port}")).expect("bind");
-
-        // Answer queries on a fake UI thread.
-        let rx = handle.cmd_rx.clone();
-        std::thread::spawn(move || {
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    ServerCommand::GetStatus { ansi, reply } => {
-                        let _ = reply.send(format!("status ansi={ansi}"));
-                    }
-                    ServerCommand::GetPanes { reply } => {
-                        let _ = reply.send("[]".to_string());
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        let send = |raw: String| -> String {
-            let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-            s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
-            s.write_all(raw.as_bytes()).expect("write");
-            let mut out = String::new();
-            let _ = s.read_to_string(&mut out);
-            out
-        };
-        let get = |path: &str, extra: &str| {
-            send(format!(
-                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Connection: close\r\n\r\n"
-            ))
-        };
-
-        let ok = get("/status?format=ansi", "");
-        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
-        assert!(ok.ends_with("status ansi=true"), "{ok}");
-        let panes = get("/panes", "");
-        assert!(panes.contains("application/json") && panes.ends_with("[]"), "{panes}");
-
-        // CSRF: a cross-origin POST (text/plain skips preflight) must not run.
-        let body = r#"{"command":"calc"}"#;
-        let csrf = send(format!(
-            "POST /command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n\
-             Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ));
-        assert!(csrf.starts_with("HTTP/1.1 403"), "{csrf}");
-        // DNS rebinding: attacker hostname in Host.
-        let rebound = send(format!(
-            "GET /status HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"
-        ));
-        assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
-        // Oversized bodies are cut off instead of buffered.
-        let big = "x".repeat(70 * 1024);
-        let huge = send(format!(
-            "POST /command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{big}",
-            big.len()
-        ));
-        assert!(huge.starts_with("HTTP/1.1 413"), "{huge}");
-        assert_eq!(get("/nope", "").lines().next(), Some("HTTP/1.1 404 Not Found"));
-    }
-}

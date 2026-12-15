@@ -140,7 +140,19 @@ fn print_help() {
           \x20 $@ $* $! ${{@}} ${{*}} ${{!}}  all words (pipe output)\n\
           \x20 $line1 ${{line1}}    raw line N\n\
           \x20 %% $$(literal)  escape to literal % / $\n\
-          \x20 Unknown %NAME% / $NAME pass through for child shell.\n\
+          \x20 $NAME / %NAME% not recognized pass through to the child\n\
+          \x20 shell (env vars are rewritten for the host: see ENV VARS).\n\
+          \n\
+          ENV VARS:\n\
+          \x20 $NAME / ${{NAME}} / %NAME% are rewritten to the host shell's\n\
+          \x20 syntax so one template works on both platforms:\n\
+          \x20   Windows: $HOME / ${{HOME}} -> %USERPROFILE%, $PATH -> %PATH%\n\
+          \x20   Unix:    %USERPROFILE% -> $HOME, %PATH% -> $PATH\n\
+          \x20 Aliases: HOME/USERPROFILE, USER/USERNAME, LOGNAME/USERNAME,\n\
+          \x20   SHELL/COMSPEC, TMPDIR/TEMP, PWD/CD, HOSTNAME/COMPUTERNAME,\n\
+          \x20   XDG_CONFIG_HOME/APPDATA, XDG_DATA_HOME/LOCALAPPDATA.\n\
+          \x20 Names already in the host's syntax stay unchanged and are\n\
+          \x20 expanded by the child shell; unknown %NAME% text stays literal.\n\
           \n\
            PER-OCCURRENCE TRANSFORM:\n\
             \x20 $1=(cmd) / %1%=(cmd) / $@=(cmd) / $line1=(cmd) ...\n\
@@ -184,34 +196,8 @@ fn print_help() {
     );
 }
 
+
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn bare_bang_detection() {
-        assert!(is_bare_bang(&args(&["$!"])));
-        assert!(is_bare_bang(&args(&["${!}"])));
-        assert!(is_bare_bang(&args(&["%!%"])));
-        assert!(!is_bare_bang(&args(&["echo", "$!"])));
-        assert!(!is_bare_bang(&args(&["$@", "$!"])));
-        assert!(!is_bare_bang(&args(&["$1"])));
-    }
-
-    #[test]
-    fn resolve_prefers_pipe_over_cache() {
-        assert_eq!(
-            resolve_input(b"new".to_vec(), Some(b"old".to_vec())),
-            b"new".to_vec()
-        );
-        assert_eq!(
-            resolve_input(vec![], Some(b"old".to_vec())),
-            b"old".to_vec()
-        );
-        assert!(resolve_input(vec![], None).is_empty());
-    }
-}
+#[path = "../../test/piper/test.rs"]
+mod test;

@@ -37,7 +37,7 @@ use base64::Engine as _;
 // §1 Tunables.
 
 /// Placeholder character kitty reserves for virtual image placement.
-const PLACEHOLDER: char = '\u{10EEEE}';
+pub(crate) const PLACEHOLDER: char = '\u{10EEEE}';
 
 /// Images retained per pane. Album art retransmits on every track change, so
 /// this must be bounded or a long session leaks memory (and GPU textures).
@@ -50,29 +50,29 @@ const MAX_APC: usize = 8 * 1024 * 1024;
 /// Cap on the base64 text accumulated across `m=1` chunks of one transmission.
 /// `MAX_APC` bounds each control string, not their sum, so without this a
 /// hostile stream of endless chunks grows `PendingTx::data` until OOM.
-const MAX_PENDING: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PENDING: usize = 64 * 1024 * 1024;
 
 /// Largest accepted image side, in pixels. Stays under the 8192 texture-size
 /// limit every wgpu backend guarantees; an upload past the device limit is a
 /// validation error that aborts the whole process.
-const MAX_DIM: u32 = 8192;
+pub(crate) const MAX_DIM: u32 = 8192;
 
 /// Largest accepted image area (64 MiB of RGBA), whatever the side lengths.
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// Decoded bytes retained per pane across all stored images. The image-count
 /// cap alone allows `MAX_IMAGES` images of `MAX_PIXELS` each (1.5 GiB).
-const MAX_STORE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_STORE_BYTES: usize = 256 * 1024 * 1024;
 
 // §2 Types.
 
 /// One decoded image, keyed by its protocol id.
-struct Image {
+pub(crate) struct Image {
     width: u32,
     height: u32,
-    rgba: Arc<Vec<u8>>,
+    pub(crate) rgba: Arc<Vec<u8>>,
     /// Bumped on every (re)transmission, so the GPU cache re-uploads on change.
-    generation: u64,
+    pub(crate) generation: u64,
 }
 
 /// A direct (`a=p`/`a=T`) placement at an absolute grid cell.
@@ -119,30 +119,30 @@ type FullCellMap = HashMap<(u32, u64), Bounds>;
 
 /// A partially parsed graphics command (chunked transmissions).
 #[derive(Default, Clone)]
-struct Control {
-    action: Option<char>,
-    format: Option<u32>,
-    width: Option<u32>,
-    height: Option<u32>,
-    id: Option<u32>,
+pub(crate) struct Control {
+    pub(crate) action: Option<char>,
+    pub(crate) format: Option<u32>,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) id: Option<u32>,
     cols: Option<u16>,
     rows: Option<u16>,
-    more: bool,
-    virtual_placement: bool,
+    pub(crate) more: bool,
+    pub(crate) virtual_placement: bool,
     compression: bool,
     delete: Option<char>,
 }
 
 /// A transmission whose payload is still arriving (`m=1` chunks).
-struct PendingTx {
+pub(crate) struct PendingTx {
     control: Control,
-    data: String,
+    pub(crate) data: String,
 }
 
 /// Per-pane image store + control-string parser.
 #[derive(Default)]
 pub struct KittyStore {
-    images: HashMap<u32, Image>,
+    pub(crate) images: HashMap<u32, Image>,
     /// Low 24 bits of an id (its foreground colour) -> full id, so placeholder
     /// cells can resolve the image they name.
     color: HashMap<u32, u32>,
@@ -151,7 +151,7 @@ pub struct KittyStore {
     placements: Vec<Placement>,
     /// Incomplete control string kept across `feed` calls.
     buffer: Vec<u8>,
-    pending: Option<PendingTx>,
+    pub(crate) pending: Option<PendingTx>,
     /// Monotonic generation, bumped whenever any image changes.
     generation: u64,
     /// Counter for synthetic ids of protocol-less images (iTerm2), whose
@@ -759,7 +759,7 @@ impl KittyStore {
 // §7 Pure helpers.
 
 /// Parse a comma-separated `key=value,…` control string.
-fn parse_control(s: &str) -> Control {
+pub(crate) fn parse_control(s: &str) -> Control {
     let mut c = Control::default();
     for kv in s.split(',') {
         let Some((k, v)) = kv.split_once('=') else {
@@ -785,7 +785,7 @@ fn parse_control(s: &str) -> Control {
 
 /// Decode an image payload to tightly packed RGBA. Supports the raw formats
 /// kitty apps actually send (`f=24` RGB, `f=32` RGBA) plus PNG (`f=100`).
-fn decode(raw: &[u8], control: &Control) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode(raw: &[u8], control: &Control) -> Option<(u32, u32, Vec<u8>)> {
     match control.format.unwrap_or(32) {
         24 => {
             let (w, h) = dims(control)?;
@@ -820,7 +820,7 @@ fn decode(raw: &[u8], control: &Control) -> Option<(u32, u32, Vec<u8>)> {
 /// Dimensions come straight from the PTY stream, so the product must never be
 /// computed unchecked (it overflows `usize` on 32-bit and aborts a build with
 /// overflow checks) and must stay uploadable as a GPU texture.
-fn pixel_count(w: u32, h: u32) -> Option<usize> {
+pub(crate) fn pixel_count(w: u32, h: u32) -> Option<usize> {
     if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
         return None;
     }
@@ -834,7 +834,7 @@ fn pixel_count(w: u32, h: u32) -> Option<usize> {
 /// Decode an encoded image (PNG/JPEG/GIF) with the same size limits as raw
 /// transmissions. The header is checked before any pixel buffer is allocated,
 /// so a tiny file declaring a huge canvas is refused instead of expanded.
-fn decode_bounded(raw: &[u8]) -> Option<image::RgbaImage> {
+pub(crate) fn decode_bounded(raw: &[u8]) -> Option<image::RgbaImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(raw))
         .with_guessed_format()
         .ok()?;
@@ -1068,10 +1068,6 @@ fn marker_intact(
     true
 }
 
-#[cfg(test)]
-#[path = "../test/kitty_tests.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "../test/wezterm_image_tests.rs"]
-mod wezterm_tests;
+
+

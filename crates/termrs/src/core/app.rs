@@ -96,7 +96,7 @@ pub struct PendingFx {
 
 /// A pane playing its close transition: still in the tree (so its rect is
 /// known) until `until`, when the leaf is actually removed.
-struct ClosingPane {
+pub(crate) struct ClosingPane {
     ws: usize,
     id: usize,
     until: std::time::Instant,
@@ -369,8 +369,8 @@ pub struct SelectMode {
     rows: u16,
     cols: u16,
     /// Anchor set by `v`/Enter; `None` until the user starts selecting.
-    anchor: Option<(u16, u16)>,
-    cur: (u16, u16),
+    pub(crate) anchor: Option<(u16, u16)>,
+    pub(crate) cur: (u16, u16),
     /// Pending multi-key prefix (`m` = match, `g` = goto).
     pending: Option<char>,
 }
@@ -397,7 +397,7 @@ impl SelectMode {
     }
 
     /// Move the cursor by a delta, clamped to the grid.
-    fn move_by(&mut self, dx: i32, dy: i32) {
+    pub(crate) fn move_by(&mut self, dx: i32, dy: i32) {
         let r = (self.cur.0 as i32 + dy).clamp(0, self.rows.saturating_sub(1) as i32) as u16;
         let c = (self.cur.1 as i32 + dx).clamp(0, self.cols.saturating_sub(1) as i32) as u16;
         self.cur = (r, c);
@@ -418,7 +418,7 @@ impl SelectMode {
     /// history, -1 down toward live). The cursor stays on its edge row (now
     /// showing new content); the anchor shifts with the content so the
     /// selection extends into history instead of jumping.
-    fn refresh_after_scroll(&mut self, lines: Vec<String>, delta: i32) {
+    pub(crate) fn refresh_after_scroll(&mut self, lines: Vec<String>, delta: i32) {
         self.rows = lines.len() as u16;
         self.cols = lines.first().map(|l| l.chars().count()).unwrap_or(0) as u16;
         self.lines = lines;
@@ -441,7 +441,7 @@ impl SelectMode {
     }
 
     /// Set the anchor at the cursor if absent, clear it otherwise.
-    fn toggle_anchor(&mut self) {
+    pub(crate) fn toggle_anchor(&mut self) {
         self.anchor = if self.anchor.is_some() {
             None
         } else {
@@ -472,7 +472,7 @@ impl SelectMode {
     }
 
     /// Helix-style text object: `mi<obj>` (inner) / `ma<obj>` (around).
-    fn select_object(&mut self, obj: char, inner: bool) {
+    pub(crate) fn select_object(&mut self, obj: char, inner: bool) {
         let row = self.cur.0;
         let col = self.cur.1;
         let chars = self.line(row);
@@ -536,7 +536,7 @@ impl SelectMode {
     }
 
     /// Helix `g`-prefix motions. True when `c` was a known goto.
-    fn goto(&mut self, c: char) -> bool {
+    pub(crate) fn goto(&mut self, c: char) -> bool {
         match c {
             'h' => self.cur = (self.cur.0, 0),
             // Last character on the line (last non-blank), not the padded end.
@@ -562,7 +562,7 @@ impl SelectMode {
     }
 
     /// Swap the cursor to the other end of the selection (helix `Alt-;`).
-    fn swap_ends(&mut self) {
+    pub(crate) fn swap_ends(&mut self) {
         if let Some(a) = self.anchor.take() {
             self.anchor = Some(self.cur);
             self.cur = a;
@@ -571,7 +571,7 @@ impl SelectMode {
 
     /// Move the cursor onto the next/previous `target` character on the line
     /// (`f`/`F`); extends the selection when one is active.
-    fn find_char(&mut self, target: char, forward: bool) {
+    pub(crate) fn find_char(&mut self, target: char, forward: bool) {
         let row = self.cur.0;
         let col = self.cur.1 as usize;
         let chars = self.line(row);
@@ -598,7 +598,7 @@ impl SelectMode {
 
     /// Move till the next/previous `target` (helix `t`/`T`): stop one cell
     /// short, staying put when already adjacent.
-    fn find_till(&mut self, target: char, forward: bool) {
+    pub(crate) fn find_till(&mut self, target: char, forward: bool) {
         let row = self.cur.0;
         let col = self.cur.1 as usize;
         let chars = self.line(row);
@@ -689,7 +689,7 @@ impl SelectMode {
     }
 
     /// Helix `w`/`W`: move to the next word start, crossing lines.
-    fn word_forward(&mut self, big: bool) {
+    pub(crate) fn word_forward(&mut self, big: bool) {
         let (mut r, mut c) = self.cur;
         // Skip the rest of the word under the cursor first.
         if Self::word_char(self.at(r, c), big) {
@@ -711,7 +711,7 @@ impl SelectMode {
     }
 
     /// Helix `b`/`B`: move to the previous word start, crossing lines.
-    fn word_backward(&mut self, big: bool) {
+    pub(crate) fn word_backward(&mut self, big: bool) {
         let Some(mut p) = self.step_back(self.cur.0, self.cur.1) else {
             return; // Already at the first cell: stay.
         };
@@ -740,7 +740,7 @@ impl SelectMode {
     }
 
     /// Helix `e`/`E`: move to the next word end, crossing lines.
-    fn word_end(&mut self, big: bool) {
+    pub(crate) fn word_end(&mut self, big: bool) {
         let Some((mut r, mut c)) = self.step_fwd(self.cur.0, self.cur.1) else {
             return; // Already at the last cell: stay.
         };
@@ -780,7 +780,7 @@ impl SelectMode {
 
     /// Helix `x`: select the cursor's line; when it is already fully
     /// selected, extend through the end of the next line instead.
-    fn extend_line(&mut self) {
+    pub(crate) fn extend_line(&mut self) {
         let row = self.cur.0;
         let last = self.last_nonblank(row);
         let full = self.anchor == Some((row, 0)) && self.cur == (row, last);
@@ -793,14 +793,14 @@ impl SelectMode {
     }
 
     /// Helix `X`: extend the selection to the cursor line's bounds.
-    fn extend_line_bounds(&mut self) {
+    pub(crate) fn extend_line_bounds(&mut self) {
         let row = self.cur.0;
         self.anchor = Some((row, 0));
         self.cur = (row, self.last_nonblank(row));
     }
 
     /// Helix `%`: select the whole grid.
-    fn select_all(&mut self) {
+    pub(crate) fn select_all(&mut self) {
         if self.rows == 0 || self.cols == 0 {
             return;
         }
@@ -809,13 +809,13 @@ impl SelectMode {
     }
 
     /// Helix `;`: collapse the selection onto the cursor (zero-width).
-    fn collapse(&mut self) {
+    pub(crate) fn collapse(&mut self) {
         self.anchor = Some(self.cur);
     }
 
     /// Helix `mm`: jump to the bracket matching the one under the cursor
     /// (`()[]{}` on the same line, nesting-aware). No match: stay put.
-    fn match_bracket(&mut self) {
+    pub(crate) fn match_bracket(&mut self) {
         const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
         let row = self.cur.0;
         let col = self.cur.1 as usize;
@@ -858,7 +858,7 @@ impl SelectMode {
 
     /// Build a selection from literal lines (tests, no pane needed).
     #[cfg(test)]
-    fn from_lines(lines: Vec<String>, cur: (u16, u16)) -> Self {
+    pub(crate) fn from_lines(lines: Vec<String>, cur: (u16, u16)) -> Self {
         let rows = lines.len() as u16;
         let cols = lines.first().map(|l| l.chars().count()).unwrap_or(0) as u16;
         Self {
@@ -885,7 +885,7 @@ impl SelectMode {
 
     /// Selected text (with `\n` between rows) or the whole grid without an
     /// anchor, trimmed.
-    fn selected_text(&self) -> String {
+    pub(crate) fn selected_text(&self) -> String {
         let text = match self.range() {
             // Whole grid (no anchor): trim each row's padding.
             None => self
@@ -946,7 +946,7 @@ pub struct Palette {
 
 impl Palette {
     /// Fresh palette: empty query, every command, first selected.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut p = Self {
             query: String::new(),
             results: Vec::new(),
@@ -1010,14 +1010,14 @@ impl Palette {
     }
 
     /// Add a typed character to the query.
-    fn push_char(&mut self, c: char) {
+    pub(crate) fn push_char(&mut self, c: char) {
         self.query.push(c);
         self.selected = 0;
         self.refilter();
     }
 
     /// Delete the last query character.
-    fn backspace(&mut self) {
+    pub(crate) fn backspace(&mut self) {
         if self.query.pop().is_some() {
             self.selected = 0;
             self.refilter();
@@ -1149,7 +1149,7 @@ pub struct CheatPicker {
 }
 
 impl CheatPicker {
-    fn new(topic: String, entries: Vec<crate::cheatsheet::CheatEntry>) -> Self {
+    pub(crate) fn new(topic: String, entries: Vec<crate::cheatsheet::CheatEntry>) -> Self {
         let mut p = Self {
             topic,
             query: String::new(),
@@ -1268,9 +1268,9 @@ impl CheatPicker {
 
 /// A finished cheat.sh import: the topic plus its parsed rows, delivered
 /// from the background fetch thread.
-struct CheatImport {
-    topic: String,
-    entries: Vec<crate::cheatsheet::CheatEntry>,
+pub(crate) struct CheatImport {
+    pub(crate) topic: String,
+    pub(crate) entries: Vec<crate::cheatsheet::CheatEntry>,
 }
 
 /// One installed font after filtering, with highlight indices.
@@ -1305,7 +1305,7 @@ pub struct FontPicker {
 
 /// One font-preview render job for the background worker. Only the latest
 /// generation's result is ever shown; older ones are dropped on arrival.
-struct PreviewRequest {
+pub(crate) struct PreviewRequest {
     generation: u64,
     path: PathBuf,
     name: String,
@@ -1315,7 +1315,7 @@ struct PreviewRequest {
 }
 
 /// A finished preview render: generation + the key it was rendered for.
-struct PreviewOutcome {
+pub(crate) struct PreviewOutcome {
     generation: u64,
     path: String,
     size: u32,
@@ -1343,7 +1343,7 @@ pub struct FontPreview {
 }
 
 impl FontPicker {
-    fn new(mut all: Vec<FontEntry>, active: &str, size: u32) -> Self {
+    pub(crate) fn new(mut all: Vec<FontEntry>, active: &str, size: u32) -> Self {
         all.insert(
             0,
             FontEntry {
@@ -1377,7 +1377,7 @@ impl FontPicker {
         p
     }
 
-    fn refilter(&mut self) {
+    pub(crate) fn refilter(&mut self) {
         use fuzzy_matcher::FuzzyMatcher;
         use fuzzy_matcher::skim::SkimMatcherV2;
         let matcher = SkimMatcherV2::default();
@@ -1443,7 +1443,7 @@ impl FontPicker {
     }
 
     /// Step the preview size (live-applied by the caller).
-    fn nudge_size(&mut self, delta: i32) {
+    pub(crate) fn nudge_size(&mut self, delta: i32) {
         let next = (self.size as i32 + delta).clamp(6, 48) as u32;
         if next != self.size {
             self.size = next;
@@ -1686,34 +1686,34 @@ pub struct App {
     /// Shared braille dot list: the UI fills it each frame and the GPU
     /// post-processor draws it. `window` hands the same `Arc` to both.
     pub braille: std::sync::Arc<std::sync::Mutex<Vec<crate::image_gpu::Dot>>>,
-    workspaces: Vec<Workspace>,
-    current: usize,
-    prompt: Option<Prompt>,
+    pub(crate) workspaces: Vec<Workspace>,
+    pub(crate) current: usize,
+    pub(crate) prompt: Option<Prompt>,
     /// Inbox menu state; the menubar renders every frame, the dropdown only
     /// while `menu_open` routes keys to it.
-    menu: MenuState<WsAction>,
-    menu_open: bool,
+    pub(crate) menu: MenuState<WsAction>,
+    pub(crate) menu_open: bool,
     /// Command palette overlay (ctrl+p).
-    palette: Option<Palette>,
+    pub(crate) palette: Option<Palette>,
     /// SQLite database of saved commands (ctrl+r picker, ctrl+shift+r save).
-    db: Option<CommandDb>,
+    pub(crate) db: Option<CommandDb>,
     db_path: PathBuf,
-    command_picker: Option<CommandPicker>,
-    command_form: Option<CommandForm>,
-    command_args: Option<CommandArgs>,
+    pub(crate) command_picker: Option<CommandPicker>,
+    pub(crate) command_form: Option<CommandForm>,
+    pub(crate) command_args: Option<CommandArgs>,
     /// cheat.sh import review overlay (tick rows to save).
-    cheat_picker: Option<CheatPicker>,
+    pub(crate) cheat_picker: Option<CheatPicker>,
     /// Font picker overlay (palette "Change font...").
-    font_picker: Option<FontPicker>,
+    pub(crate) font_picker: Option<FontPicker>,
     /// CPU-rasterized preview of the highlighted font, shown through the
     /// image overlay while the picker is open.
     font_preview: Option<FontPreview>,
     /// Background preview renderer: requests in, finished rasters out.
     /// Dropped (killing the worker) when the picker closes.
-    font_preview_tx: Option<crossbeam_channel::Sender<PreviewRequest>>,
-    font_preview_rx: Option<crossbeam_channel::Receiver<PreviewOutcome>>,
+    pub(crate) font_preview_tx: Option<crossbeam_channel::Sender<PreviewRequest>>,
+    pub(crate) font_preview_rx: Option<crossbeam_channel::Receiver<PreviewOutcome>>,
     /// Monotonic generation: stale worker results never reach the screen.
-    font_preview_gen: u64,
+    pub(crate) font_preview_gen: u64,
     /// A preview render is in flight (spinner shows in the preview box).
     font_preview_loading: bool,
     /// Last requested (path, size): repeats are not re-sent to the worker.
@@ -1727,10 +1727,10 @@ pub struct App {
     /// Pending AI answer (runs on a background thread).
     ai_rx: Option<crossbeam_channel::Receiver<Result<String, String>>>,
     /// Pending cheat.sh import (runs on a background thread).
-    cheat_rx: Option<crossbeam_channel::Receiver<Result<CheatImport, String>>>,
+    pub(crate) cheat_rx: Option<crossbeam_channel::Receiver<Result<CheatImport, String>>>,
     scrollback: Option<ScrollbackView>,
     /// Visual selection overlay for the focused pane.
-    select: Option<SelectMode>,
+    pub(crate) select: Option<SelectMode>,
     /// Open image overlay.
     image: Option<ImageView>,
     /// Aspect-fitted popup cell rect for the image overlay, computed by the
@@ -1754,7 +1754,7 @@ pub struct App {
     pub effects: EffectManager<&'static str>,
     pending_fx: Vec<PendingFx>,
     /// Panes playing their close transition (removed at each deadline).
-    closing: Vec<ClosingPane>,
+    pub(crate) closing: Vec<ClosingPane>,
     last_frame: std::time::Instant,
     /// Where the pane layout is saved between runs.
     layout_path: PathBuf,
@@ -1765,7 +1765,7 @@ pub struct App {
     /// Nudges the UI thread whenever any pane delivers output.
     wake: crossbeam_channel::Sender<()>,
     /// Live glyph height in pixels (zoomable via ctrl+plus/minus/0).
-    font_size: u32,
+    pub(crate) font_size: u32,
     /// Pending font-size change for the window host to apply.
     zoom_request: Option<u32>,
     /// IPC server: calls in; each carries its own reply channel.
@@ -1774,7 +1774,7 @@ pub struct App {
     http_cmd_rx: Option<crossbeam_channel::Receiver<crate::server::ServerCommand>>,
     /// Pane-scoped MCP servers, keyed by pane id (see `crate::mcp`).
     /// A pane's server is stopped when the pane disappears.
-    mcp_servers: std::collections::HashMap<usize, crate::mcp::PaneMcp>,
+    pub(crate) mcp_servers: std::collections::HashMap<usize, crate::mcp::PaneMcp>,
     /// Tool calls from MCP servers land here; the UI thread answers them in
     /// [`App::poll_mcp`].
     mcp_query_tx: crossbeam_channel::Sender<crate::mcp::McpQuery>,
@@ -1803,6 +1803,30 @@ impl App {
         ipc: Option<crate::ipc::IpcServer>,
         http_server: Option<crate::server::HttpServerHandle>,
         server_mode: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_initial(
+            config,
+            layout_override,
+            rt,
+            wake,
+            ipc,
+            http_server,
+            server_mode,
+            None,
+        )
+    }
+
+    /// [`App::new`] plus a command typed into the first shell once it is up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_initial(
+        config: Config,
+        layout_override: Option<PathBuf>,
+        rt: &tokio::runtime::Handle,
+        wake: &crossbeam_channel::Sender<()>,
+        ipc: Option<crate::ipc::IpcServer>,
+        http_server: Option<crate::server::HttpServerHandle>,
+        server_mode: bool,
+        initial_command: Option<String>,
     ) -> Result<Self, String> {
         // Server mode (--server) is an isolated remote-control session: it
         // must neither load nor overwrite the user's layout.toml. It boots
@@ -1901,6 +1925,17 @@ impl App {
             share_query_rx: Some(share_query_rx),
         };
         app.ws_mut().mark_seen();
+        // A command supplied on the command line (desktop "Terminal=true"
+        // entries, exo-open --launch TerminalEmulator) is typed into the
+        // freshly spawned shell, exactly as if the user had typed it.
+        if let Some(command) = initial_command {
+            let focused = app.ws().focused;
+            if let Some(pane) = app.ws_mut().pane_mut(focused) {
+                log::info!("initial command: {command}");
+                pane.write(command.as_bytes());
+                pane.write(b"\n");
+            }
+        }
         // Baseline mtime so hot-reload only fires on later changes.
         log::info!(
             "booted with {} workspace(s), layout {}",
@@ -2359,7 +2394,7 @@ impl App {
     /// doubled characters (`a--b` arrived as `a-b`, `C++` as `C+`).
     /// A single raw write takes the same path as pastes and macros and
     /// preserves every byte.
-    fn handle_http_command(&mut self, cmd: &str) {
+    pub(crate) fn handle_http_command(&mut self, cmd: &str) {
         let ws = self.ws_mut();
         let Some(p) = ws.pane_mut(ws.focused) else {
             return;
@@ -2452,7 +2487,7 @@ impl App {
 
     /// Find a pane by id in any workspace (MCP servers target a fixed pane,
     /// which need not be the focused one).
-    fn find_pane(&self, id: usize) -> Option<&crate::pty::Pane> {
+    pub(crate) fn find_pane(&self, id: usize) -> Option<&crate::pty::Pane> {
         self.workspaces.iter().find_map(|w| w.pane(id))
     }
 
@@ -2469,7 +2504,7 @@ impl App {
     /// focused pane in that direction and uses the new one; `None` reuses the
     /// focused pane as-is. Re-running on a pane that already hosts a server
     /// replaces it (the old server is stopped).
-    fn open_mcp_pane(&mut self, split: Option<SplitDir>) {
+    pub(crate) fn open_mcp_pane(&mut self, split: Option<SplitDir>) {
         let pane_id = match split {
             Some(dir) => {
                 let shell = self.config.general.shell.clone();
@@ -2677,7 +2712,7 @@ impl App {
     /// translate through the pane's cached draw rect (the border insets the
     /// grid by one cell), then press and release the button. Reports whether
     /// the pane actually forwarded the click (its app must track the mouse).
-    fn mcp_mouse_click(
+    pub(crate) fn mcp_mouse_click(
         &mut self,
         pane_id: usize,
         col: u16,
@@ -2714,7 +2749,7 @@ impl App {
     /// Emulate a drag: press `button` at `from`, drag through intermediate
     /// cells to `to`, then release. Motion reports need the pane's app to have
     /// enabled drag/any-motion tracking (DECSET 1002/1003).
-    fn mcp_mouse_drag(
+    pub(crate) fn mcp_mouse_drag(
         &mut self,
         pane_id: usize,
         from: (u16, u16),
@@ -3375,7 +3410,7 @@ impl App {
     }
 
     /// First command whose binding matches `ev`, if any.
-    fn lookup_command(&self, ev: &KeyPress) -> Option<Command> {
+    pub(crate) fn lookup_command(&self, ev: &KeyPress) -> Option<Command> {
         self.keymap()
             .into_iter()
             .find(|(specs, _)| keys::matches_any(ev, specs))
@@ -3463,7 +3498,7 @@ impl App {
 
     /// First path completion for `input`, as the suffix to append.
     /// Matches entries in the focused shell's cwd, preferring images.
-    fn complete_path(&self, input: &str) -> Option<String> {
+    pub(crate) fn complete_path(&self, input: &str) -> Option<String> {
         let last_line = input.lines().last().unwrap_or("");
         let fid = self.ws().focused;
         let cwd = self
@@ -3606,7 +3641,7 @@ impl App {
 
     /// Poll the pending cheat.sh import; open the review picker with the
     /// fresh rows (already-saved ones filtered out).
-    fn poll_cheat(&mut self) -> bool {
+    pub(crate) fn poll_cheat(&mut self) -> bool {
         let result = match self.cheat_rx.as_ref() {
             None => return false,
             Some(rx) => match rx.try_recv() {
@@ -4005,7 +4040,7 @@ impl App {
     /// Open the font picker: scan installed fonts, fuzzy-filter overlay.
     /// Monospace flags probe lazily per visible row at render time. Starts
     /// the background preview worker and requests the first preview.
-    fn open_font_picker(&mut self) {
+    pub(crate) fn open_font_picker(&mut self) {
         let fonts = crate::font::scan_fonts();
         log::info!("font picker: {} installed font(s)", fonts.len());
         self.font_preview = None;
@@ -4024,7 +4059,7 @@ impl App {
     /// (Re)start the preview worker. The previous worker, if any, is
     /// abandoned: dropping its request channel makes it exit after its
     /// current render, and its generation never matches again.
-    fn start_preview_worker(&mut self) {
+    pub(crate) fn start_preview_worker(&mut self) {
         let (req_tx, req_rx) = crossbeam_channel::unbounded::<PreviewRequest>();
         let (out_tx, out_rx) = crossbeam_channel::unbounded::<PreviewOutcome>();
         let spawned = std::thread::Builder::new()
@@ -4082,7 +4117,7 @@ impl App {
     /// Ask the worker for the highlighted font's preview, unless that exact
     /// (path, size) is already requested or shown. Sets the loading flag so
     /// the preview box shows a spinner instead of going stale-blank.
-    fn request_font_preview(&mut self) {
+    pub(crate) fn request_font_preview(&mut self) {
         let Some(tx) = self.font_preview_tx.as_ref() else {
             return;
         };
@@ -4123,7 +4158,7 @@ impl App {
     }
 
     /// Drain finished preview renders; only the latest generation applies.
-    fn poll_font_preview(&mut self) -> bool {
+    pub(crate) fn poll_font_preview(&mut self) -> bool {
         let mut latest: Option<PreviewOutcome> = None;
         loop {
             match self.font_preview_rx.as_ref() {
@@ -4259,7 +4294,7 @@ impl App {
 
     /// Close the picker, restoring the font + size live at open. The config
     /// file is untouched (it only changes on Enter).
-    fn cancel_font_picker(&mut self) {
+    pub(crate) fn cancel_font_picker(&mut self) {
         if let Some(p) = self.font_picker.take() {
             self.config.general.font = p.orig_font;
             if self.font_size != p.orig_size {
@@ -4395,7 +4430,7 @@ impl App {
     }
 
     /// Open the inbox dropdown (ctrl+o).
-    fn open_inbox(&mut self) {
+    pub(crate) fn open_inbox(&mut self) {
         self.build_menu();
         // Highlight the first group and expand it, so the dropdown is
         // visible immediately instead of only after a navigation key, then
@@ -4488,7 +4523,7 @@ impl App {
     }
 
     /// Apply one inbox action.
-    fn apply_menu_action(&mut self, action: WsAction) {
+    pub(crate) fn apply_menu_action(&mut self, action: WsAction) {
         match action {
             WsAction::Switch(i) => self.switch_to(i),
             WsAction::New => self.new_workspace(),
@@ -4511,7 +4546,7 @@ impl App {
     }
 
     /// Open the command palette (ctrl+p).
-    fn open_palette(&mut self) {
+    pub(crate) fn open_palette(&mut self) {
         self.palette = Some(Palette::new());
         self.status.clear();
     }
@@ -4576,7 +4611,7 @@ impl App {
     }
 
     /// Open the saved-command picker (ctrl+r), loading the database fresh.
-    fn open_commands(&mut self) {
+    pub(crate) fn open_commands(&mut self) {
         let Some(db) = &self.db else {
             self.status = format!(
                 "commands: database unavailable ({})",
@@ -4836,7 +4871,7 @@ impl App {
     }
 
     /// Execute a command (from a key binding, the palette, or a macro).
-    fn run_command(&mut self, cmd: Command) {
+    pub(crate) fn run_command(&mut self, cmd: Command) {
         match cmd {
             Command::SplitHorizontal => self.split(SplitDir::Horizontal),
             Command::SplitVertical => self.split(SplitDir::Vertical),
@@ -4965,7 +5000,7 @@ impl App {
     /// Modifier gating modifier+click URL opening, from `[mouse] url_mod`
     /// ("ctrl" default; "alt"/"shift" work, anything else falls back to
     /// ctrl so plain clicks never open links by accident).
-    fn url_mods(&self) -> Mods {
+    pub(crate) fn url_mods(&self) -> Mods {
         match self
             .config
             .mouse
@@ -4998,7 +5033,7 @@ impl App {
     }
 
     /// URL under full-area `(col, row)`, if any.
-    fn url_at(&self, col: u16, row: u16) -> Option<String> {
+    pub(crate) fn url_at(&self, col: u16, row: u16) -> Option<String> {
         let (id, c, r) = self.inner_at(col, row)?;
         let lines = self.ws().pane(id)?.grid_lines();
         crate::mouse::find_url(&lines, r as usize, c as usize)
@@ -5500,7 +5535,7 @@ impl App {
     }
 
     /// Enter/leave visual selection over the focused pane.
-    fn toggle_select(&mut self) {
+    pub(crate) fn toggle_select(&mut self) {
         if self.select.is_some() {
             self.select = None;
             self.status.clear();
@@ -5752,7 +5787,7 @@ impl App {
     }
 
     /// Switch to workspace `i` (acknowledge its activity, flash its pane).
-    fn switch_to(&mut self, i: usize) {
+    pub(crate) fn switch_to(&mut self, i: usize) {
         if i >= self.workspaces.len() {
             return;
         }
@@ -5776,7 +5811,7 @@ impl App {
     /// the same workspace it pointed at before. Out-of-range or no-op moves
     /// are ignored. Playing close transitions finish first so no stale
     /// workspace indices survive, and the new order is saved to disk.
-    fn move_workspace(&mut self, from: usize, to: usize) {
+    pub(crate) fn move_workspace(&mut self, from: usize, to: usize) {
         let n = self.workspaces.len();
         if from == to || from >= n || to >= n {
             return;
@@ -5800,7 +5835,7 @@ impl App {
     }
 
     /// Create workspace `ws-N` and switch to it.
-    fn new_workspace(&mut self) {
+    pub(crate) fn new_workspace(&mut self) {
         let name = self.next_workspace_name();
         let shell = self.config.general.shell.clone();
         let sb = self.config.general.scrollback;
@@ -5823,7 +5858,7 @@ impl App {
     /// Clone the current workspace: the same split tree and every pane's
     /// directory, rebuilt as fresh shells. The clone is named `ws-N` and
     /// becomes the current workspace.
-    fn clone_current_workspace(&mut self) {
+    pub(crate) fn clone_current_workspace(&mut self) {
         let Some(src) = self.workspaces.get(self.current) else {
             return;
         };
@@ -5860,7 +5895,7 @@ impl App {
     }
 
     /// Close current workspace; quits when it was the last one.
-    fn close_current_workspace(&mut self) {
+    pub(crate) fn close_current_workspace(&mut self) {
         self.complete_closing();
         if self.workspaces.len() <= 1 {
             log::info!("quit: closed the last workspace/pane");
@@ -5877,7 +5912,7 @@ impl App {
 
 /// Build the shell command that opens `path` in `editor`, quoting for the
 /// platform shell so paths with spaces work.
-fn edit_invocation(editor: &str, path: &std::path::Path) -> String {
+pub(crate) fn edit_invocation(editor: &str, path: &std::path::Path) -> String {
     let shown = path.display();
     if cfg!(windows) {
         format!("{editor} \"{shown}\"")
@@ -5982,6 +6017,4 @@ fn textarea_input(ev: &KeyPress) -> Input {
     }
 }
 
-#[cfg(test)]
-#[path = "../test/app_tests.rs"]
-mod tests;
+
