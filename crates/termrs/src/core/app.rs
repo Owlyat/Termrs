@@ -1795,6 +1795,7 @@ impl App {
     /// `layout_override` (from `--layout`) wins over the config-adjacent path.
     /// `rt` hosts one blocking reader thread per pane; `wake` nudges the UI
     /// thread whenever any pane delivers output.
+    #[allow(dead_code)]
     pub fn new(
         config: Config,
         layout_override: Option<PathBuf>,
@@ -2216,7 +2217,9 @@ impl App {
         };
         for id in visible {
             let Some(pane) = ws.pane(id) else { continue };
-            let Some(rect) = ws.pane_rect(id) else { continue };
+            let Some(rect) = ws.pane_rect(id) else {
+                continue;
+            };
             let inner = Block::default().borders(Borders::ALL).inner(rect);
             if inner.width == 0 || inner.height == 0 {
                 continue;
@@ -2280,7 +2283,11 @@ impl App {
                     self.handle_http_command(&cmd);
                 }
                 crate::server::ServerCommand::GetStatus { ansi, reply } => {
-                    let format = if ansi { ScreenFormat::Ansi } else { ScreenFormat::Plain };
+                    let format = if ansi {
+                        ScreenFormat::Ansi
+                    } else {
+                        ScreenFormat::Plain
+                    };
                     let text = self.focused_screen_text(format);
                     if let Err(e) = reply.send(text) {
                         log::debug!("http: status reply dropped: {e}");
@@ -2830,13 +2837,7 @@ impl App {
     }
 
     /// Press a named key in a specific pane (mirrors the HTTP `/key` path).
-    fn mcp_press_key(
-        &mut self,
-        pane_id: usize,
-        key: &str,
-        modifier: Option<&str>,
-        times: u32,
-    ) {
+    fn mcp_press_key(&mut self, pane_id: usize, key: &str, modifier: Option<&str>, times: u32) {
         use crate::keys::{Key, KeyKind, KeyPress};
         let mods = Self::mcp_mods(modifier);
         let k = match key {
@@ -3831,7 +3832,10 @@ impl App {
         // neither spin forever nor kill instantly).
         let timeout = std::time::Duration::from_secs(self.config.ai.timeout_s.clamp(5, 3600));
         std::thread::spawn(move || {
-            if tx.send(crate::ai::run_full(&command, &lead, &q, &saved, timeout)).is_err() {
+            if tx
+                .send(crate::ai::run_full(&command, &lead, &q, &saved, timeout))
+                .is_err()
+            {
                 log::debug!("ai: answer dropped (superseded by newer question)");
             }
         });
@@ -3897,12 +3901,7 @@ impl App {
         let target = self.ws().focused;
         // Guarded by the `len() <= 1` return above, so a survivor exists;
         // degrade to no-op rather than abort if the invariant ever slips.
-        let Some(survivor) = self
-            .ws()
-            .leaf_ids()
-            .into_iter()
-            .find(|&id| id != target)
-        else {
+        let Some(survivor) = self.ws().leaf_ids().into_iter().find(|&id| id != target) else {
             return;
         };
         self.ws_mut().set_focused(survivor);
@@ -5147,7 +5146,12 @@ impl App {
     fn menu_dropdown_group(&self) -> Option<usize> {
         match self.menu.highlight().and_then(|item| item.data.clone()) {
             Some(WsAction::Switch(_)) => Some(0),
-            Some(WsAction::New | WsAction::CloneCurrent | WsAction::CloseCurrent | WsAction::RenameCurrent) => Some(1),
+            Some(
+                WsAction::New
+                | WsAction::CloneCurrent
+                | WsAction::CloseCurrent
+                | WsAction::RenameCurrent,
+            ) => Some(1),
             Some(WsAction::SavedCommands | WsAction::NewCommand | WsAction::ImportCheat) => Some(2),
             None => None,
         }
@@ -6016,5 +6020,3 @@ fn textarea_input(ev: &KeyPress) -> Input {
         shift: ev.mods.contains(Mods::SHIFT),
     }
 }
-
-

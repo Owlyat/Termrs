@@ -292,13 +292,12 @@ fn resolve_launch_args(args: &[String]) -> Result<Option<String>, String> {
     if args.is_empty() {
         return Ok(None);
     }
-    if args.len() == 1 {
-        if let Some(dir) = directory_argument(&args[0]) {
+    if args.len() == 1
+        && let Some(dir) = directory_argument(&args[0]) {
             std::env::set_current_dir(&dir)
                 .map_err(|e| format!("cannot enter {}: {e}", dir.display()))?;
             return Ok(None);
         }
-    }
     Ok(Some(args.join(" ")))
 }
 
