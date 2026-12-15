@@ -610,9 +610,18 @@ impl Default for Keys {
 
 /// AI assistant used by the "Ask AI" palette command.
 ///
-/// `command` is any CLI that reads a prompt on stdin and writes the answer
-/// on stdout (e.g. `ollama run llama3`, `llm`, `aichat`, `sgpt`). Empty
-/// disables the feature.
+/// `command` is any CLI that reads a prompt on stdin (no placeholders) or
+/// accepts it as a file (with placeholders) and writes the answer on stdout
+/// (e.g. `ollama run llama3`, `llm`, `aichat`, `sgpt`). Empty disables the
+/// feature.
+///
+/// Placeholders: `{prompt}` expands to the path of a temp file holding the
+/// full conversation (system prompt + question + any probe feedback);
+/// `{question}` expands to a temp file holding just the user's question.
+/// The text itself is never placed in the shell command line, so model output
+/// cannot become shell syntax. Use them with a CLI's file flag, e.g.
+/// `aichat -f {prompt} {question}`. With neither placeholder, the full
+/// conversation is written to the CLI's stdin instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ai {
     #[serde(default)]

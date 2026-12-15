@@ -5415,46 +5415,57 @@ mod ai_tests {
             assert!(err.contains("this_command_does_not_exist_xyz"), "err: {err}");
         }
 
-        /// Placeholders become environment references, never the text itself; the
-        /// reference is quoted to fit the config's quoting.
+        /// `{prompt}` / `{question}` become paths to temp files holding the
+        /// text, never the text itself in the shell line. The files are removed
+        /// when the guard is dropped.
         #[test]
         fn substitutes_prompt_and_question() {
-            let line = r#"llama cli -m "C:\m.gguf" -p {question} -st"#;
-            let (out, had) = apply_placeholders(line, "SYS\n\nQ", "list files");
+            let prompt = "SYS\n\nGoal text";
+            let question = "list files";
+            let line = r#"aichat -f {prompt} {question}"#;
+            let (files, out, had) = apply_placeholders(line, prompt, question).unwrap();
             assert!(had);
-            assert_eq!(
-                out,
-                format!(
-                    r#"llama cli -m "C:\m.gguf" -p {} -st"#,
-                    env_ref(QUESTION_ENV, QuoteCtx::None)
-                )
-            );
             assert!(!out.contains("list files"), "raw value leaked: {out}");
+            assert!(!out.contains("SYS"), "raw value leaked: {out}");
+            assert!(out.starts_with("aichat -f "), "out: {out}");
 
-            // Already double quoted in the config: reference drops its own quotes.
-            let quoted = r#"llama cli -m "C:\m.gguf" -p "{question}" -st"#;
-            let (out, _) = apply_placeholders(quoted, "SYS\n\nQ", "list files");
-            assert_eq!(
-                out,
-                format!(
-                    r#"llama cli -m "C:\m.gguf" -p "{}" -st"#,
-                    env_ref(QUESTION_ENV, QuoteCtx::Double)
-                )
+            // The substituted tokens are paths to files with the right content.
+            let path_q = out.split_whitespace().last().unwrap();
+            assert!(
+                std::fs::read_to_string(path_q).unwrap() == question,
+                "question file content"
             );
+            let path_p = out.split_whitespace().nth(3).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(path_p).unwrap(),
+                prompt,
+                "prompt file content"
+            );
+            drop(files);
+            assert!(!std::path::Path::new(path_q).exists(), "temp file leaked");
+            assert!(!std::path::Path::new(path_p).exists(), "temp file leaked");
 
-            // `{prompt}` route, and both placeholders at once.
-            let (out, _) = apply_placeholders("{prompt} {question}", "SYS", "q");
-            assert!(out.contains(PROMPT_ENV) && out.contains(QUESTION_ENV));
+            // Both placeholders at once produce two distinct files.
+            let (files, out, had) = apply_placeholders("{prompt} {question}", "SYS", "q").unwrap();
+            assert!(had);
+            let tokens: Vec<_> = out.split_whitespace().collect();
+            assert_eq!(tokens.len(), 2);
+            assert_ne!(tokens[0], tokens[1]);
+            assert_eq!(files.len(), 2);
+            drop(files);
 
-            // No placeholder -> line returned verbatim.
-            let plain = r#"llama cli -m "C:\m.gguf" -st"#;
-            let (same, had) = apply_placeholders(plain, "x", "y");
+            // No placeholder -> line returned verbatim, no files created.
+            let plain = r#"aichat --prompt hi"#;
+            let (files, same, had) = apply_placeholders(plain, "x", "y").unwrap();
             assert!(!had);
             assert_eq!(same, plain);
+            assert!(files.len() == 0);
         }
 
         /// Model output (a db query, a reply) must never reach the shell as
         /// syntax: it used to be pasted into the `sh -c` / `cmd /C` line.
+        /// Now only a generated file path is substituted; the text lives in a
+        /// file the CLI reads as data.
         #[test]
         fn placeholder_values_never_become_shell_syntax() {
             for hostile in [
@@ -5464,21 +5475,28 @@ mod ai_tests {
                 "x; rm -rf ~",
                 "x'\" quoted",
             ] {
-                let (out, _) = apply_placeholders("ai -p {question}", "", hostile);
+                let (files, out, _) = apply_placeholders("ai -p {question}", "", hostile).unwrap();
                 for needle in ["touch", "calc", "rm -rf", hostile] {
                     assert!(!out.contains(needle), "{hostile:?} leaked into {out:?}");
                 }
+                // The value is preserved verbatim as file data.
+                let path = out.split_whitespace().last().unwrap();
+                assert_eq!(std::fs::read_to_string(path).unwrap(), hostile);
+                drop(files);
             }
         }
 
-        /// End to end: the value still reaches the CLI, through the environment.
+        /// End to end: the question still reaches the CLI, through the file.
         #[test]
-        fn placeholder_value_arrives_through_environment() {
-            let out = run("echo {question}", "", "termrs env probe").unwrap();
-            assert!(out.contains("termrs env probe"), "out: {out}");
+        fn placeholder_value_arrives_through_file() {
+            // `type` on Windows, `cat` elsewhere: print the substituted file.
+            let reader = if cfg!(windows) { "type" } else { "cat" };
+            let cmd = format!("{reader} {{question}}");
+            let out = run(&cmd, "", "termrs file probe").unwrap();
+            assert!(out.contains("termrs file probe"), "out: {out}");
             // Shell metacharacters in the value are data, not syntax.
-            let out = run("echo {question}", "", "a & b").unwrap();
-            assert!(out.contains("a & b") || out.contains("a &"), "out: {out}");
+            let out = run(&cmd, "", "a & b").unwrap();
+            assert!(out.contains("a & b"), "out: {out}");
         }
 
         /// The help probe runs `<tool> --help`, so a path or a flag is refused
