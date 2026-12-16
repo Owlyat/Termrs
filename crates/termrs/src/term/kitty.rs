@@ -1329,16 +1329,6 @@ fn dim_to_px(spec: DimSpec, cell_px: u32, screen_cells: u16) -> Option<u128> {
     }
 }
 
-/// Ceiling division that is total (never divides by zero).
-fn div_ceil_u128(a: u128, b: u128) -> u128 {
-    a.div_ceil(b.max(1))
-}
-
-/// Clamp a resolved cell count to `u16`.
-fn clamp_u16(n: u128) -> u16 {
-    u16::try_from(n).unwrap_or(u16::MAX)
-}
-
 /// Resolve iTerm2 `width`/`height` specs to a placement's cell rectangle.
 /// Both sides explicit fill the requested cells; when only one side is
 /// explicit the other is derived from the image's aspect ratio using the
