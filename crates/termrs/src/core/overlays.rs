@@ -73,6 +73,48 @@ impl Prompt {
     }
 }
 
+/// Shared query editing and wrapped selection movement for the pickers.
+pub(crate) trait PickerQuery {
+    fn query_mut(&mut self) -> &mut String;
+    fn selected_mut(&mut self) -> &mut usize;
+    fn result_len(&self) -> usize;
+    fn rebuild(&mut self);
+
+    /// Move the selection by `delta`, wrapping.
+    fn move_sel(&mut self, delta: i32) {
+        let len = self.result_len();
+        if len == 0 {
+            return;
+        }
+        let current = *self.selected_mut();
+        let Ok(n) = i64::try_from(len) else {
+            return;
+        };
+        let Ok(cur) = i64::try_from(current) else {
+            return;
+        };
+        let next = (cur + i64::from(delta)).rem_euclid(n);
+        if let Ok(next) = usize::try_from(next) {
+            *self.selected_mut() = next;
+        }
+    }
+
+    /// Add a typed character to the query.
+    fn push_char(&mut self, c: char) {
+        self.query_mut().push(c);
+        *self.selected_mut() = 0;
+        self.rebuild();
+    }
+
+    /// Delete the last query character.
+    fn backspace(&mut self) {
+        if self.query_mut().pop().is_some() {
+            *self.selected_mut() = 0;
+            self.rebuild();
+        }
+    }
+}
+
 /// One command-palette entry after fuzzy filtering.
 pub struct PaletteItem {
     pub cmd: Command,
@@ -143,31 +185,26 @@ impl Palette {
         self.results = results.into_iter().map(|(_, item)| item).collect();
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
     }
+}
 
-    /// Move the selection by `delta`, wrapping.
-    pub(crate) fn move_sel(&mut self, delta: i32) {
-        if self.results.is_empty() {
-            return;
-        }
-        let n = self.results.len() as i32;
-        self.selected = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
+impl PickerQuery for Palette {
+    fn query_mut(&mut self) -> &mut String {
+        &mut self.query
     }
 
-    /// Add a typed character to the query.
-    pub(crate) fn push_char(&mut self, c: char) {
-        self.query.push(c);
-        self.selected = 0;
+    fn selected_mut(&mut self) -> &mut usize {
+        &mut self.selected
+    }
+
+    fn result_len(&self) -> usize {
+        self.results.len()
+    }
+
+    fn rebuild(&mut self) {
         self.refilter();
     }
-
-    /// Delete the last query character.
-    pub(crate) fn backspace(&mut self) {
-        if self.query.pop().is_some() {
-            self.selected = 0;
-            self.refilter();
-        }
-    }
 }
+
 /// One saved-command row after filtering, with highlight indices.
 pub struct CommandHit {
     pub item: SavedCommand,
@@ -239,30 +276,27 @@ impl CommandPicker {
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
     }
 
-    pub(crate) fn move_sel(&mut self, delta: i32) {
-        if self.results.is_empty() {
-            return;
-        }
-        let n = self.results.len() as i32;
-        self.selected = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
-    }
-
-    pub(crate) fn push_char(&mut self, c: char) {
-        self.query.push(c);
-        self.selected = 0;
-        self.refilter();
-    }
-
-    pub(crate) fn backspace(&mut self) {
-        if self.query.pop().is_some() {
-            self.selected = 0;
-            self.refilter();
-        }
-    }
-
     pub(crate) fn remove_id(&mut self, id: i64) {
         self.all.retain(|c| c.id != id);
         self.selected = 0;
+        self.refilter();
+    }
+}
+
+impl PickerQuery for CommandPicker {
+    fn query_mut(&mut self) -> &mut String {
+        &mut self.query
+    }
+
+    fn selected_mut(&mut self) -> &mut usize {
+        &mut self.selected
+    }
+
+    fn result_len(&self) -> usize {
+        self.results.len()
+    }
+
+    fn rebuild(&mut self) {
         self.refilter();
     }
 }
@@ -356,27 +390,6 @@ impl CheatPicker {
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
     }
 
-    pub(crate) fn move_sel(&mut self, delta: i32) {
-        if self.results.is_empty() {
-            return;
-        }
-        let n = self.results.len() as i32;
-        self.selected = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
-    }
-
-    pub(crate) fn push_char(&mut self, c: char) {
-        self.query.push(c);
-        self.selected = 0;
-        self.refilter();
-    }
-
-    pub(crate) fn backspace(&mut self) {
-        if self.query.pop().is_some() {
-            self.selected = 0;
-            self.refilter();
-        }
-    }
-
     /// Tick/untick the highlighted row.
     pub(crate) fn toggle_selected(&mut self) {
         if let Some(hit) = self.results.get(self.selected)
@@ -407,6 +420,24 @@ impl CheatPicker {
             .filter(|i| i.checked)
             .map(|i| i.entry.clone())
             .collect()
+    }
+}
+
+impl PickerQuery for CheatPicker {
+    fn query_mut(&mut self) -> &mut String {
+        &mut self.query
+    }
+
+    fn selected_mut(&mut self) -> &mut usize {
+        &mut self.selected
+    }
+
+    fn result_len(&self) -> usize {
+        self.results.len()
+    }
+
+    fn rebuild(&mut self) {
+        self.refilter();
     }
 }
 
@@ -562,30 +593,6 @@ impl FontPicker {
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
     }
 
-    pub(crate) fn move_sel(&mut self, delta: i32) {
-        if self.results.is_empty() {
-            return;
-        }
-        let n = self.results.len() as i32;
-        let next = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
-        if next != self.selected {
-            self.selected = next;
-        }
-    }
-
-    pub(crate) fn push_char(&mut self, c: char) {
-        self.query.push(c);
-        self.selected = 0;
-        self.refilter();
-    }
-
-    pub(crate) fn backspace(&mut self) {
-        if self.query.pop().is_some() {
-            self.selected = 0;
-            self.refilter();
-        }
-    }
-
     /// Step the preview size (live-applied by the caller).
     pub(crate) fn nudge_size(&mut self, delta: i32) {
         let next = (self.size as i32 + delta).clamp(6, 48) as u32;
@@ -679,6 +686,24 @@ impl FontPicker {
                     .and_then(|e| e.mono);
             }
         }
+    }
+}
+
+impl PickerQuery for FontPicker {
+    fn query_mut(&mut self) -> &mut String {
+        &mut self.query
+    }
+
+    fn selected_mut(&mut self) -> &mut usize {
+        &mut self.selected
+    }
+
+    fn result_len(&self) -> usize {
+        self.results.len()
+    }
+
+    fn rebuild(&mut self) {
+        self.refilter();
     }
 }
 
