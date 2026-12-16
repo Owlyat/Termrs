@@ -606,9 +606,11 @@ pub(crate) fn collect_auto_fallbacks(paths: &[std::path::PathBuf]) -> Vec<Vec<u8
 
 /// Same ordering/cap as [`collect_auto_fallbacks`], also returning each
 /// fallback's `advance_ratio` from the single parse used for mono detection.
+type FallbackBytes = (Vec<u8>, Option<(f32, f32)>);
+
 fn collect_auto_fallbacks_with_metrics(
     paths: &[std::path::PathBuf],
-) -> Vec<(Vec<u8>, Option<(f32, f32)>)> {
+) -> Vec<FallbackBytes> {
     let mut mono = Vec::new();
     let mut rest = Vec::new();
     for path in paths {

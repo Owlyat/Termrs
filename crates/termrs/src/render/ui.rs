@@ -660,6 +660,79 @@ fn centered(area: Rect, pct_x: u16, pct_y: u16) -> Rect {
         .split(v[1])[1]
 }
 
+/// Theme accent color or `fallback` when the config leaves it unset.
+fn accent_or(app: &App, fallback: Color) -> Color {
+    app.theme_colors()
+        .accent
+        .map(|[r, g, b]| Color::Rgb(r, g, b))
+        .unwrap_or(fallback)
+}
+
+/// First visible row index keeping `selected` in a `view_h`-row viewport.
+fn visible_start(selected: usize, view_h: usize) -> usize {
+    if selected >= view_h {
+        selected.saturating_add(1).saturating_sub(view_h)
+    } else {
+        0
+    }
+}
+
+/// Draw a modal popup chrome (clear + border + title) and return its inner rect.
+fn popup_inner(
+    frame: &mut Frame,
+    area: Rect,
+    pct_x: u16,
+    pct_y: u16,
+    title: impl Into<Line<'static>>,
+    border: Color,
+) -> Rect {
+    let popup = centered(area, pct_x, pct_y);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(border));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    inner
+}
+
+/// Single-line bordered query/filter field shared by picker overlays.
+fn render_query_field(frame: &mut Frame, area: Rect, title: &str, query: &str, border: Color) {
+    let qblock = Block::default()
+        .borders(Borders::ALL)
+        .title(title.to_string())
+        .border_style(Style::default().fg(border));
+    let qinner = qblock.inner(area);
+    frame.render_widget(qblock, area);
+    if qinner.width > 0 && qinner.height > 0 {
+        frame.render_widget(
+            Paragraph::new(format!("{query}▏")).style(Style::default().fg(Color::White)),
+            qinner,
+        );
+    }
+}
+
+/// Append fuzzy-matched text, bolding matched character indices.
+fn push_marked_text(
+    spans: &mut Vec<Span<'static>>,
+    text: &str,
+    indices: &[usize],
+    selected: bool,
+    accent: Color,
+) {
+    for (idx, ch) in text.chars().enumerate() {
+        let style = if indices.contains(&idx) {
+            Style::default().fg(accent).add_modifier(Modifier::BOLD)
+        } else if selected {
+            Style::default().fg(Color::White)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(ch.to_string(), style));
+    }
+}
+
 /// Fire queued split/focus/close transitions against computed layout rects.
 /// Effect name + duration come from `[fx]`; disabled/unknown/zero means no
 /// effect (the pane still appears or is removed as usual).
@@ -744,14 +817,14 @@ fn render_palette(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(p) = app.palette_ref() else {
         return;
     };
-    let popup = centered(area, 60, 60);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" command palette (type to filter, enter run, esc close) ")
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = popup_inner(
+        frame,
+        area,
+        60,
+        60,
+        " command palette (type to filter, enter run, esc close) ",
+        Color::Cyan,
+    );
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -761,36 +834,16 @@ fn render_palette(frame: &mut Frame, app: &mut App, area: Rect) {
         .constraints([Constraint::Length(3), Constraint::Min(1)])
         .split(inner);
     // Query line.
-    let qblock = Block::default()
-        .borders(Borders::ALL)
-        .title(" query ")
-        .border_style(Style::default().fg(Color::DarkGray));
-    let qinner = qblock.inner(rows[0]);
-    frame.render_widget(qblock, rows[0]);
-    if qinner.width > 0 && qinner.height > 0 {
-        let q = format!("{}▏", p.query);
-        frame.render_widget(
-            Paragraph::new(q).style(Style::default().fg(Color::White)),
-            qinner,
-        );
-    }
+    render_query_field(frame, rows[0], " query ", &p.query, Color::DarkGray);
 
     // Filtered list, scrolled to keep the selection visible.
-    let view_h = rows[1].height as usize;
+    let view_h = usize::from(rows[1].height);
     if view_h == 0 {
         return;
     }
     let total = p.results.len();
-    let start = if p.selected >= view_h {
-        p.selected + 1 - view_h
-    } else {
-        0
-    };
-    let accent = app
-        .theme_colors()
-        .accent
-        .map(|[r, g, b]| Color::Rgb(r, g, b))
-        .unwrap_or(Color::Cyan);
+    let start = visible_start(p.selected, view_h);
+    let accent = accent_or(app, Color::Cyan);
     if total == 0 {
         frame.render_widget(
             Paragraph::new("  (no matching command)").style(Style::default().fg(Color::DarkGray)),
@@ -807,17 +860,7 @@ fn render_palette(frame: &mut Frame, app: &mut App, area: Rect) {
             Style::default().fg(accent),
         ));
         // Highlight matched characters.
-        for (idx, ch) in item.label.chars().enumerate() {
-            let hit = item.indices.contains(&idx);
-            let style = if hit {
-                Style::default().fg(accent).add_modifier(Modifier::BOLD)
-            } else if selected {
-                Style::default().fg(Color::White)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            spans.push(Span::styled(ch.to_string(), style));
-        }
+        push_marked_text(&mut spans, item.label, &item.indices, selected, accent);
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), rows[1]);
@@ -825,22 +868,18 @@ fn render_palette(frame: &mut Frame, app: &mut App, area: Rect) {
 
 /// Saved-command picker (ctrl+r): query line over the command database.
 fn render_command_picker(frame: &mut Frame, app: &mut App, area: Rect) {
-    let accent = app
-        .theme_colors()
-        .accent
-        .map(|[r, g, b]| Color::Rgb(r, g, b))
-        .unwrap_or(Color::Cyan);
+    let accent = accent_or(app, Color::Cyan);
     let Some(p) = app.command_picker_ref() else {
         return;
     };
-    let popup = centered(area, 64, 64);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" commands (type to filter, enter run, ctrl+e edit, del remove, esc close) ")
-        .border_style(Style::default().fg(accent));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = popup_inner(
+        frame,
+        area,
+        64,
+        64,
+        " commands (type to filter, enter run, ctrl+e edit, del remove, esc close) ",
+        accent,
+    );
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -848,20 +887,9 @@ fn render_command_picker(frame: &mut Frame, app: &mut App, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(1)])
         .split(inner);
-    let qblock = Block::default()
-        .borders(Borders::ALL)
-        .title(" query ")
-        .border_style(Style::default().fg(Color::DarkGray));
-    let qinner = qblock.inner(rows[0]);
-    frame.render_widget(qblock, rows[0]);
-    if qinner.width > 0 && qinner.height > 0 {
-        frame.render_widget(
-            Paragraph::new(format!("{}▏", p.query)).style(Style::default().fg(Color::White)),
-            qinner,
-        );
-    }
+    render_query_field(frame, rows[0], " query ", &p.query, Color::DarkGray);
 
-    let view_h = rows[1].height as usize;
+    let view_h = usize::from(rows[1].height);
     if view_h == 0 {
         return;
     }
@@ -873,11 +901,7 @@ fn render_command_picker(frame: &mut Frame, app: &mut App, area: Rect) {
         );
         return;
     }
-    let start = if p.selected >= view_h {
-        p.selected + 1 - view_h
-    } else {
-        0
-    };
+    let start = visible_start(p.selected, view_h);
     let mut lines: Vec<Line> = Vec::new();
     for (i, hit) in p.results.iter().enumerate().skip(start).take(view_h) {
         let selected = i == p.selected;
@@ -886,16 +910,13 @@ fn render_command_picker(frame: &mut Frame, app: &mut App, area: Rect) {
             if selected { "▶ " } else { "  " },
             Style::default().fg(accent),
         ));
-        for (idx, ch) in hit.item.command.chars().enumerate() {
-            let style = if hit.indices.contains(&idx) {
-                Style::default().fg(accent).add_modifier(Modifier::BOLD)
-            } else if selected {
-                Style::default().fg(Color::White)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            spans.push(Span::styled(ch.to_string(), style));
-        }
+        push_marked_text(
+            &mut spans,
+            &hit.item.command,
+            &hit.indices,
+            selected,
+            accent,
+        );
         if !hit.item.comment.trim().is_empty() {
             spans.push(Span::styled(
                 format!("  {}", hit.item.comment.trim()),
@@ -919,27 +940,23 @@ fn render_command_picker(frame: &mut Frame, app: &mut App, area: Rect) {
 
 /// cheat.sh import review (tick rows with space, then Enter adds them).
 fn render_cheat_picker(frame: &mut Frame, app: &mut App, area: Rect) {
-    let accent = app
-        .theme_colors()
-        .accent
-        .map(|[r, g, b]| Color::Rgb(r, g, b))
-        .unwrap_or(Color::Cyan);
+    let accent = accent_or(app, Color::Cyan);
     let Some(p) = app.cheat_picker_ref() else {
         return;
     };
     let checked = p.checked_count();
     let total = p.items.len();
-    let popup = centered(area, 72, 72);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(
+    let inner = popup_inner(
+        frame,
+        area,
+        72,
+        72,
+        format!(
             " import cheat.sh/{} ({checked}/{total} ticked, ctrl+e edit, enter add, esc cancel) ",
             p.topic
-        ))
-        .border_style(Style::default().fg(accent));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+        ),
+        accent,
+    );
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -951,18 +968,7 @@ fn render_cheat_picker(frame: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Length(1),
         ])
         .split(inner);
-    let qblock = Block::default()
-        .borders(Borders::ALL)
-        .title(" filter ")
-        .border_style(Style::default().fg(Color::DarkGray));
-    let qinner = qblock.inner(rows[0]);
-    frame.render_widget(qblock, rows[0]);
-    if qinner.width > 0 && qinner.height > 0 {
-        frame.render_widget(
-            Paragraph::new(format!("{}▏", p.query)).style(Style::default().fg(Color::White)),
-            qinner,
-        );
-    }
+    render_query_field(frame, rows[0], " filter ", &p.query, Color::DarkGray);
     frame.render_widget(
         Paragraph::new(
             "space tick | ctrl+a all shown | ctrl+u clear | ctrl+e edit | enter add ticked | esc cancel",
@@ -971,7 +977,7 @@ fn render_cheat_picker(frame: &mut Frame, app: &mut App, area: Rect) {
         rows[2],
     );
 
-    let view_h = rows[1].height as usize;
+    let view_h = usize::from(rows[1].height);
     if view_h == 0 {
         return;
     }
@@ -982,11 +988,7 @@ fn render_cheat_picker(frame: &mut Frame, app: &mut App, area: Rect) {
         );
         return;
     }
-    let start = if p.selected >= view_h {
-        p.selected + 1 - view_h
-    } else {
-        0
-    };
+    let start = visible_start(p.selected, view_h);
     let mut lines: Vec<Line> = Vec::new();
     for (i, hit) in p.results.iter().enumerate().skip(start).take(view_h) {
         let Some(item) = p.item(hit) else {
@@ -1006,16 +1008,13 @@ fn render_cheat_picker(frame: &mut Frame, app: &mut App, area: Rect) {
                 Color::DarkGray
             }),
         ));
-        for (idx, ch) in item.entry.command.chars().enumerate() {
-            let style = if hit.indices.contains(&idx) {
-                Style::default().fg(accent).add_modifier(Modifier::BOLD)
-            } else if selected {
-                Style::default().fg(Color::White)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            spans.push(Span::styled(ch.to_string(), style));
-        }
+        push_marked_text(
+            &mut spans,
+            &item.entry.command,
+            &hit.indices,
+            selected,
+            accent,
+        );
         if !item.entry.comment.trim().is_empty() {
             spans.push(Span::styled(
                 format!("  {}", item.entry.comment.trim()),
@@ -1030,11 +1029,7 @@ fn render_cheat_picker(frame: &mut Frame, app: &mut App, area: Rect) {
 /// Font picker (palette "Change font..."): installed fonts, fuzzy filter,
 /// Enter applies the highlighted one (updates `[general] font` live).
 fn render_font_picker(frame: &mut Frame, app: &mut App, area: Rect) {
-    let accent = app
-        .theme_colors()
-        .accent
-        .map(|[r, g, b]| Color::Rgb(r, g, b))
-            .unwrap_or(Color::Cyan);
+    let accent = accent_or(app, Color::Cyan);
     let preview_loading = app.font_preview_loading();
     // Spinner area captured while the picker is borrowed, rendered after
     // the borrow ends (`&mut app.throbber` would conflict with it).
@@ -1043,14 +1038,14 @@ fn render_font_picker(frame: &mut Frame, app: &mut App, area: Rect) {
         let Some(p) = app.font_picker_mut() else {
             return;
         };
-        let popup = centered(area, 64, 64);
-        frame.render_widget(Clear, popup);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" fonts (tab: font/size, enter apply, esc close) ")
-            .border_style(Style::default().fg(accent));
-        let inner = block.inner(popup);
-        frame.render_widget(block, popup);
+        let inner = popup_inner(
+            frame,
+            area,
+            64,
+            64,
+            " fonts (tab: font/size, enter apply, esc close) ",
+            accent,
+        );
         if inner.width == 0 || inner.height < 6 {
             return;
         }
@@ -1065,18 +1060,13 @@ fn render_font_picker(frame: &mut Frame, app: &mut App, area: Rect) {
             .split(inner);
         // Query field.
         let q_focus = p.focus == crate::app::PickerFocus::List;
-        let qblock = Block::default()
-            .borders(Borders::ALL)
-            .title(" query ")
-            .border_style(Style::default().fg(if q_focus { accent } else { Color::DarkGray }));
-        let qinner = qblock.inner(rows[0]);
-        frame.render_widget(qblock, rows[0]);
-        if qinner.width > 0 && qinner.height > 0 {
-            frame.render_widget(
-                Paragraph::new(format!("{}▏", p.query)).style(Style::default().fg(Color::White)),
-                qinner,
-            );
-        }
+        render_query_field(
+            frame,
+            rows[0],
+            " query ",
+            &p.query,
+            if q_focus { accent } else { Color::DarkGray },
+        );
         // Size field: focused shows the key hint and the pending digits.
         let s_focus = p.focus == crate::app::PickerFocus::Size;
         let sblock = Block::default()
@@ -1121,7 +1111,7 @@ fn render_font_picker(frame: &mut Frame, app: &mut App, area: Rect) {
             ));
         }
         // List.
-        let view_h = rows[3].height as usize;
+        let view_h = usize::from(rows[3].height);
         if view_h > 0 {
             if p.results.is_empty() {
                 frame.render_widget(
@@ -1130,11 +1120,7 @@ fn render_font_picker(frame: &mut Frame, app: &mut App, area: Rect) {
                     rows[3],
                 );
             } else {
-                let start = if p.selected >= view_h {
-                    p.selected + 1 - view_h
-                } else {
-                    0
-                };
+                let start = visible_start(p.selected, view_h);
                 let mut lines: Vec<Line> = Vec::new();
                 // Lazy monospace flags for the visible rows (one parse per
                 // font ever; unreadable stays untagged).
@@ -1156,16 +1142,13 @@ fn render_font_picker(frame: &mut Frame, app: &mut App, area: Rect) {
                         if active { "● " } else { "○ " },
                         Style::default().fg(if active { accent } else { Color::DarkGray }),
                     ));
-                    for (idx, ch) in hit.item.name.chars().enumerate() {
-                        let style = if hit.indices.contains(&idx) {
-                            Style::default().fg(accent).add_modifier(Modifier::BOLD)
-                        } else if selected {
-                            Style::default().fg(Color::White)
-                        } else {
-                            Style::default().fg(Color::Gray)
-                        };
-                        spans.push(Span::styled(ch.to_string(), style));
-                    }
+                    push_marked_text(
+                        &mut spans,
+                        &hit.item.name,
+                        &hit.indices,
+                        selected,
+                        accent,
+                    );
                     if hit.mono == Some(false) {
                         spans.push(Span::styled(
                             "  [not monospace]",
@@ -1198,18 +1181,11 @@ fn render_command_form(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(form) = app.command_form_mut() else {
         return;
     };
-    let popup = centered(area, 64, 24);
-    frame.render_widget(Clear, popup);
     let title = match form.edit_id {
         Some(id) => format!(" edit command #{id} (tab field, enter save, esc back) "),
         None => " save command (tab field, enter save, esc cancel) ".to_string(),
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title)
-        .border_style(Style::default().fg(Color::Green));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = popup_inner(frame, area, 64, 24, title, Color::Green);
     if inner.width == 0 || inner.height < 4 {
         return;
     }
@@ -1242,14 +1218,14 @@ fn render_command_args(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(args) = app.command_args_mut() else {
         return;
     };
-    let popup = centered(area, 64, 40);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" fill placeholders (enter/tab next, esc cancel) ")
-        .border_style(Style::default().fg(Color::Yellow));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = popup_inner(
+        frame,
+        area,
+        64,
+        40,
+        " fill placeholders (enter/tab next, esc cancel) ",
+        Color::Yellow,
+    );
     if inner.width == 0 || inner.height < 2 {
         return;
     }
@@ -1292,11 +1268,7 @@ fn render_command_args(frame: &mut Frame, app: &mut App, area: Rect) {
 /// Vim-style environment-variable editor: scrollable list of KEY = VALUE rows
 /// (selected row highlights its normal-mode cursor) plus an insert-mode field.
 fn render_env_editor(frame: &mut Frame, app: &mut App, area: Rect) {
-    let accent = app
-        .theme_colors()
-        .accent
-        .map(|[r, g, b]| Color::Rgb(r, g, b))
-        .unwrap_or(Color::Green);
+    let accent = accent_or(app, Color::Green);
     let Some(ed) = app.env_editor_mut() else {
         return;
     };
@@ -1329,11 +1301,7 @@ fn render_env_editor(frame: &mut Frame, app: &mut App, area: Rect) {
 
     ed.list_rect = list_area;
     let view_h = usize::from(list_area.height);
-    let start = if ed.selected >= view_h {
-        ed.selected.saturating_add(1).saturating_sub(view_h)
-    } else {
-        0
-    };
+    let start = visible_start(ed.selected, view_h);
     ed.scroll_start = start;
 
     let mut lines: Vec<Line> = Vec::new();
