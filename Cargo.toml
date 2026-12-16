@@ -19,7 +19,7 @@ path = "crates/termrs/src/main.rs"
 
 [dependencies]
 ratatui = "0.30"
-ratatui-wgpu = "0.5"
+ratatui-wgpu = "0.6"
 winit = "0.30"
 pollster = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
