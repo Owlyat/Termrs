@@ -30,7 +30,9 @@ pub use crate::overlays::{
     FontHit, FontPicker, FontPreview, FormOrigin, Palette, PaletteItem, PickerFocus, Prompt,
     PromptKind,
 };
-pub(crate) use crate::overlays::{CheatImport, PREVIEW_BODY, PreviewOutcome, PreviewRequest};
+pub(crate) use crate::overlays::{
+    CheatImport, PREVIEW_BODY, PickerQuery, PreviewOutcome, PreviewRequest,
+};
 
 /// One-shot tachyonfx transition fired by ui once its target rect is known.
 pub struct PendingFx {
@@ -2967,15 +2969,7 @@ impl App {
                     }
                 }
                 Key::Backspace => p.backspace(),
-                Key::Char(_) => {
-                    if let Some(t) = ev.text.as_deref().filter(|t| !t.is_empty()) {
-                        for c in t.chars() {
-                            p.push_char(c);
-                        }
-                    } else if let Key::Char(c) = ev.key {
-                        p.push_char(c);
-                    }
-                }
+                Key::Char(_) => push_query_text(p, &ev, false),
                 _ => {}
             }
         }
@@ -3496,17 +3490,7 @@ impl App {
                     Key::Char('p') if ctrl => p.move_sel(-1),
                     Key::Char('n') if ctrl => p.move_sel(1),
                     Key::Backspace => p.backspace(),
-                    Key::Char(_) | Key::Space => {
-                        if let Some(t) = ev.text.as_deref().filter(|t| !t.is_empty()) {
-                            for c in t.chars() {
-                                p.push_char(c);
-                            }
-                        } else if let Key::Char(c) = ev.key {
-                            p.push_char(c);
-                        } else {
-                            p.push_char(' ');
-                        }
-                    }
+                    Key::Char(_) | Key::Space => push_query_text(p, &ev, true),
                     _ => {}
                 },
             }
@@ -3880,17 +3864,7 @@ impl App {
             Key::Char('n') if ctrl => p.move_sel(1),
             Key::Backspace => p.backspace(),
             // Any other printable key (Honor the produced text when present.)
-            Key::Char(_) | Key::Space => {
-                if let Some(t) = ev.text.as_deref().filter(|t| !t.is_empty()) {
-                    for c in t.chars() {
-                        p.push_char(c);
-                    }
-                } else if let Key::Char(c) = ev.key {
-                    p.push_char(c);
-                } else {
-                    p.push_char(' ');
-                }
-            }
+            Key::Char(_) | Key::Space => push_query_text(p, &ev, true),
             _ => {}
         }
         if let Some(cmd) = run {
@@ -3965,17 +3939,7 @@ impl App {
                 Key::Char('e') if ctrl => edit = p.results.get(p.selected).map(|h| h.item.clone()),
                 Key::Delete => delete = p.results.get(p.selected).map(|h| h.item.id),
                 Key::Backspace => p.backspace(),
-                Key::Char(_) | Key::Space => {
-                    if let Some(t) = ev.text.as_deref().filter(|t| !t.is_empty()) {
-                        for c in t.chars() {
-                            p.push_char(c);
-                        }
-                    } else if let Key::Char(c) = ev.key {
-                        p.push_char(c);
-                    } else {
-                        p.push_char(' ');
-                    }
-                }
+                Key::Char(_) | Key::Space => push_query_text(p, &ev, true),
                 _ => {}
             }
         }
@@ -5235,6 +5199,21 @@ impl App {
 
 // §7 Helpers (pure, no `App` borrow): key predicates, text objects,
 // editor invocation, textarea translation.
+
+/// Feed a printable key to a picker query, honoring produced text first.
+/// `space_fallback` appends a literal space when neither text nor a char key
+/// is present.
+fn push_query_text<P: PickerQuery>(p: &mut P, ev: &KeyPress, space_fallback: bool) {
+    if let Some(t) = ev.text.as_deref().filter(|t| !t.is_empty()) {
+        for c in t.chars() {
+            p.push_char(c);
+        }
+    } else if let Key::Char(c) = ev.key {
+        p.push_char(c);
+    } else if space_fallback {
+        p.push_char(' ');
+    }
+}
 
 /// Build the shell command that opens `path` in `editor`, quoting for the
 /// platform shell so paths with spaces work.
