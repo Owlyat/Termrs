@@ -66,6 +66,8 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
         leak_cached(bytes)
     };
 
+    // Parse the primary once: normalization used to re-parse it per fallback.
+    let primary_ratio = advance_ratio(primary);
     let mut set = Vec::new();
     if fallbacks.is_empty() {
         // Auto: every readable fallback candidate, monospace first. A single
@@ -73,15 +75,16 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
         // Symbol, emoji in Segoe UI Emoji, ...). Proportional files still
         // load (coverage matters more than advances for rare glyphs) but sort
         // last so common text never touches their advances.
-        for mut bytes in collect_auto_fallbacks(&fallback_candidates()) {
-            normalize_fallback_metrics(primary, &mut bytes);
+        for (mut bytes, ratio) in collect_auto_fallbacks_with_metrics(&fallback_candidates()) {
+            normalize_fallback_metrics_with(primary_ratio, ratio, &mut bytes);
             set.push(leak_cached(bytes));
         }
     } else {
         for f in fallbacks {
             match std::fs::read(f) {
                 Ok(mut bytes) => {
-                    normalize_fallback_metrics(primary, &mut bytes);
+                    let ratio = advance_ratio(&bytes);
+                    normalize_fallback_metrics_with(primary_ratio, ratio, &mut bytes);
                     set.push(leak_cached(bytes));
                 }
                 Err(e) => eprintln!("termrs: cannot read fallback font {f:?}: {e}"),
@@ -109,11 +112,21 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
 /// shrinking the height raises `char_width()` to match the primary while the
 /// drawn glyphs stay the same size (and the ascender/descender scale together,
 /// so the baseline does not move).
+#[cfg(test)]
 pub(crate) fn normalize_fallback_metrics(primary: &[u8], fallback: &mut [u8]) {
-    let Some(r) = advance_ratio(primary) else {
+    let ratio = advance_ratio(fallback);
+    normalize_fallback_metrics_with(advance_ratio(primary), ratio, fallback);
+}
+
+fn normalize_fallback_metrics_with(
+    primary_ratio: Option<(f32, f32)>,
+    fallback_ratio: Option<(f32, f32)>,
+    fallback: &mut [u8],
+) {
+    let Some(r) = primary_ratio else {
         return;
     };
-    let Some(fr) = advance_ratio(fallback) else {
+    let Some(fr) = fallback_ratio else {
         return;
     };
     if fr.0 / fr.1 >= r.0 / r.1 {
@@ -146,6 +159,10 @@ pub(crate) fn normalize_fallback_metrics(primary: &[u8], fallback: &mut [u8]) {
 /// `(advance('m'), height())` for a font, used for the cell-width ratio.
 pub(crate) fn advance_ratio(bytes: &[u8]) -> Option<(f32, f32)> {
     let face = rustybuzz::Face::from_slice(bytes, 0)?;
+    advance_ratio_face(&face)
+}
+
+fn advance_ratio_face(face: &rustybuzz::Face) -> Option<(f32, f32)> {
     let gid = face.glyph_index('m')?;
     let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32;
     let height = face.height() as f32;
@@ -579,7 +596,19 @@ pub(crate) const MAX_AUTO_FALLBACKS: usize = 6;
 /// Collect automatic fallback bytes: every readable candidate, monospace
 /// files first. Unparseable-but-readable files still load last (the backend
 /// skips files it cannot parse, and they may still carry glyphs).
+#[cfg(test)]
 pub(crate) fn collect_auto_fallbacks(paths: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
+    collect_auto_fallbacks_with_metrics(paths)
+        .into_iter()
+        .map(|(bytes, _)| bytes)
+        .collect()
+}
+
+/// Same ordering/cap as [`collect_auto_fallbacks`], also returning each
+/// fallback's `advance_ratio` from the single parse used for mono detection.
+fn collect_auto_fallbacks_with_metrics(
+    paths: &[std::path::PathBuf],
+) -> Vec<(Vec<u8>, Option<(f32, f32)>)> {
     let mut mono = Vec::new();
     let mut rest = Vec::new();
     for path in paths {
@@ -589,16 +618,20 @@ pub(crate) fn collect_auto_fallbacks(paths: &[std::path::PathBuf]) -> Vec<Vec<u8
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        let is_mono = rustybuzz::Face::from_slice(&bytes, 0)
-            .map(|f| f.is_monospaced())
-            .unwrap_or(false);
+        let (is_mono, ratio) = match rustybuzz::Face::from_slice(&bytes, 0) {
+            Some(face) => (face.is_monospaced(), advance_ratio_face(&face)),
+            None => (false, None),
+        };
         if is_mono {
-            mono.push(bytes);
+            mono.push((bytes, ratio));
         } else {
-            rest.push(bytes);
+            rest.push((bytes, ratio));
         }
     }
-    mono.into_iter().chain(rest).take(MAX_AUTO_FALLBACKS).collect()
+    mono.into_iter()
+        .chain(rest)
+        .take(MAX_AUTO_FALLBACKS)
+        .collect()
 }
 
 /// Glyph-fallback fonts: Nerd Font icons / symbol coverage.
