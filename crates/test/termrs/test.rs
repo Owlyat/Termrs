@@ -7880,7 +7880,336 @@ mod kitty_tests {
             assert!(store.images.contains_key(&20), "newest image must survive");
         }
 
+        fn png_sized(width: u32, height: u32) -> Vec<u8> {
+            let img =
+                image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]));
+            let mut buf = Vec::new();
+            img.write_to(
+                &mut std::io::Cursor::new(&mut buf),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+            buf
+        }
 
+        fn iterm2_seq(args: &str, png: &[u8]) -> Vec<u8> {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+            format!(
+                "\x1b]1337;File=inline=1;size={};{args}:{b64}\x07",
+                png.len()
+            )
+            .into_bytes()
+        }
+
+        /// iTerm2 width/height accept bare cells, pixels and percent of the
+        /// screen dimensions.
+        #[test]
+        fn iterm2_dimension_units_resolve_to_cells() {
+            let png = png_sized(4, 2);
+            for (args, want) in [
+                ("width=3;height=2;doNotMoveCursor=1", (3, 2)),
+                ("width=16px;height=32px;doNotMoveCursor=1", (2, 2)),
+                ("width=50%;height=50%;doNotMoveCursor=1", (10, 3)),
+            ] {
+                let mut store = KittyStore::new();
+                store.set_cell_px(8, 16);
+                let mut parser = vt100::Parser::new(6, 20, 0);
+                store.feed(&iterm2_seq(args, &png), &mut parser);
+                let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16));
+                assert_eq!(gs.len(), 1, "{args}");
+                assert_eq!(
+                    (gs[0].cells.2, gs[0].cells.3),
+                    want,
+                    "cell span for {args}"
+                );
+            }
+        }
+
+        /// A single explicit iTerm2 dimension keeps the image's aspect ratio.
+        #[test]
+        fn iterm2_single_dimension_preserves_aspect() {
+            let png = png_sized(4, 2); // 2:1 image on square cells.
+            for (args, want) in [
+                ("width=4;doNotMoveCursor=1", (4, 2)),
+                ("height=2;doNotMoveCursor=1", (4, 2)),
+            ] {
+                let mut store = KittyStore::new();
+                store.set_cell_px(8, 8);
+                let mut parser = vt100::Parser::new(6, 20, 0);
+                parser.process(b"\x1b[2;2H");
+                store.feed(&iterm2_seq(args, &png), &mut parser);
+                let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 8));
+                assert_eq!(gs.len(), 1, "{args}");
+                assert_eq!(gs[0].cells, (1, 1, want.0, want.1), "{args}");
+            }
+        }
+
+        /// `doNotMoveCursor=1` leaves the cursor on the first image cell.
+        #[test]
+        fn iterm2_do_not_move_cursor_keeps_cursor_anchored() {
+            let png = png_sized(2, 2);
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(6, 20, 0);
+            parser.process(b"\x1b[3;4H");
+            assert_eq!(parser.screen().cursor_position(), (2, 3));
+            store.feed(
+                &iterm2_seq("width=2;height=2;doNotMoveCursor=1", &png),
+                &mut parser,
+            );
+            assert_eq!(parser.screen().cursor_position(), (2, 3));
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!(gs[0].cells, (3, 2, 2, 2));
+
+            store.feed(b"X", &mut parser);
+            assert_eq!(parser.screen().cell(2, 3).unwrap().contents(), "X");
+            assert_eq!(parser.screen().cursor_position(), (2, 4));
+        }
+
+        /// By default the iTerm2 cursor moves to column 0 of the line below the
+        /// image; subsequent output lands there while the image stays put.
+        #[test]
+        fn iterm2_default_cursor_policy_advances_below_image() {
+            let png = png_sized(2, 2);
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(6, 20, 0);
+            parser.process(b"\x1b[3;4H");
+            store.feed(&iterm2_seq("width=2;height=2", &png), &mut parser);
+            assert_eq!(parser.screen().cursor_position(), (4, 0));
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!(gs[0].cells, (3, 2, 2, 2));
+
+            store.feed(b"Z", &mut parser);
+            assert_eq!(parser.screen().cell(4, 0).unwrap().contents(), "Z");
+            assert_eq!(
+                store
+                    .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+                    .len(),
+                1,
+                "writing below the image does not overwrite its cells"
+            );
+        }
+
+        /// Stamping an image at the bottom-right corner clips to the screen and
+        /// must not scroll or panic.
+        #[test]
+        fn iterm2_stamping_at_bottom_right_does_not_scroll() {
+            let png = png_sized(4, 4);
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(4, 4, 0);
+            parser.process(b"AAAA\r\nBBBB\r\nCCCC\r\nDDDD");
+            parser.process(b"\x1b[4;4H");
+            store.feed(&iterm2_seq("width=4;height=4", &png), &mut parser);
+
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!(gs[0].cells, (3, 3, 1, 1));
+            assert_eq!(parser.screen().size(), (4, 4));
+            assert_eq!(parser.screen().cursor_position(), (3, 0));
+            assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "A");
+            assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "B");
+            assert_eq!(parser.screen().cell(2, 0).unwrap().contents(), "C");
+            assert_eq!(parser.screen().cell(3, 0).unwrap().contents(), "D");
+        }
+
+        /// Continuation chunks may repeat the image id without repeating the
+        /// action/format/dimensions; the first chunk's control fields survive
+        /// and the final chunk completes the payload and placement.
+        #[test]
+        fn kitty_continuation_chunk_merges_control_and_stores_image() {
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(4, 4, 0);
+            store.feed(
+                b"\x1b_Gi=9,a=T,f=32,s=1,v=1,c=2,r=1,x=0,y=0,w=1,h=1,m=1;AQ\x1b\\",
+                &mut parser,
+            );
+            assert_eq!(store.len(), 0);
+            store.feed(b"\x1b_Gi=9,m=1;ID\x1b\\", &mut parser);
+            assert_eq!(store.len(), 0);
+            store.feed(b"\x1b_Gi=9,m=0;BA==\x1b\\", &mut parser);
+            assert_eq!(store.len(), 1);
+
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+            assert_eq!(gs.len(), 1, "a=T from the first chunk still places");
+            assert_eq!(gs[0].image.as_slice(), &[1, 2, 3, 4]);
+            assert_eq!((gs[0].width, gs[0].height), (1, 1));
+            assert_eq!(
+                (gs[0].cells.2, gs[0].cells.3),
+                (2, 1),
+                "first chunk's c/r retained across continuation chunks"
+            );
+        }
+
+        /// A direct placement's source crop is reflected in its UV rectangle.
+        #[test]
+        fn kitty_direct_placement_crop_maps_to_uv() {
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(4, 4, 0);
+            let raw = vec![0u8; 4 * 4 * 4];
+            let data = base64::engine::general_purpose::STANDARD.encode(raw);
+            let seq = format!(
+                "\x1b_Gi=7,a=T,f=32,U=0,s=4,v=4,c=2,r=2,x=1,y=1,w=2,h=2;{data}\x1b\\"
+            );
+            store.feed(seq.as_bytes(), &mut parser);
+
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!(gs[0].cells, (0, 0, 2, 2));
+            let want = [0.25f32, 0.25, 0.75, 0.75];
+            for (got, want) in gs[0].uv.iter().zip(want) {
+                assert!((got - want).abs() < 1e-6, "uv {:?} != {want:?}", gs[0].uv);
+            }
+        }
+
+        /// With only `c=3`, rows follow the image aspect: a 64x32 image at
+        /// 8x16 cells spans 3 cells wide (24 px) => 12 px tall => 1 row.
+        #[test]
+        fn kitty_partial_column_count_derives_rows_from_aspect() {
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(4, 4, 0);
+            let raw = vec![0u8; 64 * 32 * 4];
+            let data = base64::engine::general_purpose::STANDARD.encode(raw);
+            let seq = format!("\x1b_Gi=7,a=T,f=32,U=0,s=64,v=32,c=3;{data}\x1b\\");
+            store.feed(seq.as_bytes(), &mut parser);
+
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!(gs[0].cells, (0, 0, 3, 1));
+        }
+
+        /// Kitty cursor policy: `C=1` keeps the cursor; `C=0` or absent moves it
+        /// below the placement.
+        #[test]
+        fn kitty_cursor_policy_keeps_or_advances_cursor() {
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(6, 20, 0);
+            let raw = vec![0u8; 8 * 16 * 4];
+            let data = base64::engine::general_purpose::STANDARD.encode(raw);
+            let place = |store: &mut KittyStore, parser: &mut vt100::Parser, policy: &str| {
+                let seq = format!(
+                    "\x1b_Gi=10,a=T,f=32,U=0,s=8,v=16,c=1,r=1{policy};{data}\x1b\\"
+                );
+                store.feed(seq.as_bytes(), parser);
+            };
+
+            parser.process(b"\x1b[2;3H");
+            place(&mut store, &mut parser, ",C=1");
+            assert_eq!(parser.screen().cursor_position(), (1, 2));
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!(gs[0].cells, (2, 1, 1, 1));
+
+            parser.process(b"\x1b[2;3H");
+            place(&mut store, &mut parser, "");
+            assert_eq!(parser.screen().cursor_position(), (2, 2));
+
+            parser.process(b"\x1b[2;3H");
+            place(&mut store, &mut parser, ",C=0");
+            assert_eq!(parser.screen().cursor_position(), (2, 2));
+        }
+
+        /// Delete by placement id (`d=p`) and by cursor cell (`d=c`).
+        #[test]
+        fn kitty_delete_by_placement_id_and_cursor_cell() {
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(4, 4, 0);
+            feed(&mut store, &transmit_rgba(7, 8, 16));
+            store.feed(
+                b"\x1b[1;1H\x1b_Gi=7,a=p,p=5,c=1,r=1,C=1\x1b\\",
+                &mut parser,
+            );
+            store.feed(
+                b"\x1b[2;2H\x1b_Gi=7,a=p,p=6,c=1,r=1,C=1\x1b\\",
+                &mut parser,
+            );
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+            assert_eq!(gs.len(), 2);
+            assert!(gs.iter().any(|g| g.placement == 5));
+            assert!(gs.iter().any(|g| g.placement == 6));
+
+            store.feed(b"\x1b_Ga=d,d=p,p=5\x1b\\", &mut parser);
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!(gs[0].placement, 6);
+
+            // Cursor on the remaining placement's cell; d=c removes it.
+            store.feed(b"\x1b[2;2H\x1b_Ga=d,d=c\x1b\\", &mut parser);
+            assert!(store
+                .graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16))
+                .is_empty());
+        }
+
+        /// Graphics are returned sorted by z-index ascending (higher paints on top).
+        #[test]
+        fn kitty_graphics_sorted_by_z_index_ascending() {
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(6, 10, 0);
+            feed(&mut store, &transmit_rgba(1, 8, 16));
+            feed(&mut store, &transmit_rgba(2, 8, 16));
+            store.feed(
+                b"\x1b[1;1H\x1b_Gi=2,a=p,c=1,r=1,z=5,C=1\x1b\\",
+                &mut parser,
+            );
+            store.feed(
+                b"\x1b[3;2H\x1b_Gi=1,a=p,c=1,r=1,z=-1,C=1\x1b\\",
+                &mut parser,
+            );
+
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 10, 6), (8, 16));
+            assert_eq!(gs.len(), 2);
+            assert_eq!(gs[0].image_id, 1);
+            assert_eq!(gs[1].image_id, 2);
+        }
+
+        /// Kitty quiet modes: q=1 suppresses OK but still reports errors; q=2
+        /// suppresses every reply. The id=32/o=z EINVAL contract is preserved.
+        #[test]
+        fn kitty_quiet_modes_filter_query_replies() {
+            let mut store = KittyStore::new();
+            let mut parser = vt100::Parser::new(4, 4, 0);
+            assert!(store
+                .feed(
+                    b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24,q=1;AAAA\x1b\\",
+                    &mut parser
+                )
+                .is_empty());
+            assert_eq!(
+                store.feed(
+                    b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24,q=1;AAAA\x1b\\",
+                    &mut parser
+                ),
+                b"\x1b_Gi=32;EINVAL\x1b\\"
+            );
+            assert_eq!(
+                store.feed(
+                    b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24,o=z,q=1;AAAA\x1b\\",
+                    &mut parser
+                ),
+                b"\x1b_Gi=31;EINVAL\x1b\\"
+            );
+            assert!(store
+                .feed(
+                    b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24,q=2;AAAA\x1b\\",
+                    &mut parser
+                )
+                .is_empty());
+            assert!(store
+                .feed(
+                    b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24,q=2;AAAA\x1b\\",
+                    &mut parser
+                )
+                .is_empty());
+        }
 }
 
 mod wezterm_image_tests {
