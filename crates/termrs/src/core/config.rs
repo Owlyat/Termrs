@@ -812,6 +812,11 @@ impl Config {
         .unwrap_or_default()
     }
 
+    /// User-managed environment overlay (`env.toml` in the state dir).
+    pub fn env_path(&self) -> PathBuf {
+        self.state_dir().join("env.toml")
+    }
+
     /// Where the saved pane layout lives: next to the config when known,
     /// else `layout.toml` in the current directory.
     pub fn layout_path(&self) -> PathBuf {

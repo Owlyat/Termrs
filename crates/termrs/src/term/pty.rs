@@ -267,6 +267,7 @@ impl Pane {
     /// Spawn `shell` (empty = auto) in a new PTY, pumping output on its own
     /// tokio blocking thread (`rt`). Every delivered chunk also pings `wake`
     /// so the UI thread redraws without waiting for its poll heartbeat.
+    #[cfg(test)]
     pub fn spawn(
         id: usize,
         shell: &str,
@@ -275,7 +276,7 @@ impl Pane {
         wake: &crossbeam_channel::Sender<()>,
     ) -> Result<Self, String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        Self::spawn_in(id, shell, scrollback, rt, wake, &cwd)
+        Self::spawn_in(id, shell, scrollback, rt, wake, &cwd, &crate::envcfg::EnvOverlay::default())
     }
 
     /// Spawn like [`spawn`], but start the shell in `cwd` instead of the
@@ -289,6 +290,7 @@ impl Pane {
         rt: &tokio::runtime::Handle,
         wake: &crossbeam_channel::Sender<()>,
         cwd: &std::path::Path,
+        env: &crate::envcfg::EnvOverlay,
     ) -> Result<Self, String> {
         let system = native_pty_system();
         let size = PtySize {
@@ -334,6 +336,11 @@ impl Pane {
         if std::env::var_os("PROMPT").is_none() {
             cmd.env("PROMPT", "$E]133;A$E\\$P$G");
         }
+        // User env overlay goes last so it can override/remove any built-in.
+        env.apply_with(|k, v| match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        });
 
         let child = spawn_without_ctrlc_inherit(&*pair.slave, cmd, shell)?;
         drop(pair.slave);

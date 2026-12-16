@@ -170,6 +170,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     render_font_picker(frame, app, area);
     render_command_form(frame, app, area);
     render_command_args(frame, app, area);
+    if app.env_editor_mut().is_some() {
+        render_env_editor(frame, app, centered(area, 85, 80));
+    }
     if let Some(pa) = prompt_area {
         render_prompt(frame, app, pa);
     }
@@ -1284,6 +1287,171 @@ fn render_command_args(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+
+
+/// Vim-style environment-variable editor: scrollable list of KEY = VALUE rows
+/// (selected row highlights its normal-mode cursor) plus an insert-mode field.
+fn render_env_editor(frame: &mut Frame, app: &mut App, area: Rect) {
+    let accent = app
+        .theme_colors()
+        .accent
+        .map(|[r, g, b]| Color::Rgb(r, g, b))
+        .unwrap_or(Color::Green);
+    let Some(ed) = app.env_editor_mut() else {
+        return;
+    };
+    ed.list_rect = Rect::default();
+    ed.scroll_start = 0;
+    let has_insert = ed.insert.is_some();
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Environment Variables ")
+        .border_style(Style::default().fg(accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let min_height = if has_insert { 6 } else { 3 };
+    if inner.width == 0 || inner.height < min_height {
+        return;
+    }
+    let mut constraints = vec![Constraint::Min(1)];
+    if has_insert {
+        constraints.push(Constraint::Length(3));
+    }
+    constraints.push(Constraint::Length(2));
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(inner);
+    let list_area = rows[0];
+    let field_row = if has_insert { rows.get(1).copied() } else { None };
+    let footer = if has_insert { rows.get(2) } else { rows.get(1) };
+
+    ed.list_rect = list_area;
+    let view_h = usize::from(list_area.height);
+    let start = if ed.selected >= view_h {
+        ed.selected.saturating_add(1).saturating_sub(view_h)
+    } else {
+        0
+    };
+    ed.scroll_start = start;
+
+    let mut lines: Vec<Line> = Vec::new();
+    if ed.rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No variables. Press n to add.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for (i, row) in ed.rows.iter().enumerate().skip(start).take(view_h) {
+        let selected = i == ed.selected;
+        let marker = if selected { "▶ " } else { "  " };
+        let mut spans = vec![Span::styled(
+            format!("{marker}{} = ", row.name),
+            Style::default()
+                .fg(if selected { Color::White } else { Color::Gray })
+                .add_modifier(Modifier::BOLD),
+        )];
+        let safe: Vec<char> = row
+            .value
+            .chars()
+            .map(|c| if c == '\t' { ' ' } else if c.is_control() { '?' } else { c })
+            .collect();
+        if selected && !ed.is_insert() {
+            let cur = ed.cursor_col;
+            let before: String = safe.iter().take(cur).collect();
+            let at: String = safe.get(cur).map(|c| c.to_string()).unwrap_or_default();
+            let after: String = safe
+                .iter()
+                .skip(cur.saturating_add(1))
+                .collect();
+            if !before.is_empty() {
+                spans.push(Span::styled(before, Style::default().fg(Color::White)));
+            }
+            if at.is_empty() {
+                spans.push(Span::styled(" ", Style::default().bg(accent)));
+            } else {
+                spans.push(Span::styled(
+                    at,
+                    Style::default().fg(Color::Black).bg(accent),
+                ));
+            }
+            if !after.is_empty() {
+                spans.push(Span::styled(after, Style::default().fg(Color::White)));
+            }
+        } else {
+            let value: String = safe.into_iter().collect();
+            spans.push(Span::styled(
+                value,
+                Style::default().fg(if selected { Color::White } else { Color::Gray }),
+            ));
+        }
+        let tag = match row.kind {
+            crate::envcfg::EnvRowKind::Inherited => None,
+            crate::envcfg::EnvRowKind::Overridden => Some(" (override)"),
+            crate::envcfg::EnvRowKind::New => Some(" (new)"),
+            crate::envcfg::EnvRowKind::Unset => Some(" (unset)"),
+        };
+        if let Some(t) = tag {
+            spans.push(Span::styled(t, Style::default().fg(Color::Yellow)));
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), list_area);
+
+    if let (Some(fr), Some(ins)) = (field_row, ed.insert.as_ref()) {
+        let title = match &ins.kind {
+            crate::envcfg::InsertKind::Value { index } => format!(
+                " edit {} (enter/esc save) ",
+                ed.rows.get(*index).map(|r| r.name.as_str()).unwrap_or("?")
+            ),
+            crate::envcfg::InsertKind::NewName => {
+                " new variable name (enter next, esc cancel) ".to_string()
+            }
+            crate::envcfg::InsertKind::NewValue { name } => {
+                format!(" new variable {name} value (enter save, esc cancel) ")
+            }
+        };
+        let b = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(accent));
+        let bi = b.inner(fr);
+        frame.render_widget(b, fr);
+        frame.render_widget(&ins.text, bi);
+    }
+
+    let Some(footer) = footer else {
+        return;
+    };
+    let mode = if ed.is_insert() {
+        "-- INSERT --"
+    } else if ed.pending_d {
+        "-- NORMAL --  d"
+    } else {
+        "-- NORMAL --"
+    };
+    let hint = if ed.is_insert() {
+        "Enter commit  Esc back"
+    } else {
+        "j/k select  h/l move  i/a/A/I edit  x del  dd delete  n new  r restore  q close"
+    };
+    let mut foot = vec![Line::from(vec![
+        Span::styled(
+            mode,
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(hint, Style::default().fg(Color::DarkGray)),
+    ])];
+    if let Some(note) = &ed.notice {
+        foot.push(Line::from(Span::styled(
+            note.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    frame.render_widget(Paragraph::new(Text::from(foot)), *footer);
+}
 
 fn render_selection(
     frame: &mut Frame,

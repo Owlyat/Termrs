@@ -3712,6 +3712,228 @@ mod config_tests {
         }
 }
 
+mod env_tests {
+    #![allow(unused_imports)]
+    use crate::app::*;
+    use crate::config::Config;
+    use crate::envcfg::*;
+    use crate::keys::*;
+    use ratatui::layout::Rect;
+    use ratatui_textarea::TextArea;
+    use std::collections::BTreeMap;
+
+    fn kp(key: Key) -> KeyPress {
+        KeyPress { key, mods: Mods::empty(), text: None, kind: KeyKind::Press }
+    }
+
+    fn typ(ed: &mut EnvEditor, s: &str) {
+        for c in s.chars() {
+            ed.handle_key(&kp(Key::Char(c)));
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("termrs-env-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn key_value_validation_and_overlay() {
+        assert!(valid_key("FOO") && valid_key("_A1"));
+        for bad in ["", "1BAD", "with space", "A-B", "é"] {
+            assert!(!valid_key(bad), "accepted key {bad:?}");
+        }
+        assert!(valid_value("") && valid_value("a=b \"q\" \\ $HOME;"));
+        for bad in ["a\nb", "a\rb", "a\0b"] {
+            assert!(!valid_value(bad), "accepted value {bad:?}");
+        }
+        let mut ov = EnvOverlay::default();
+        ov.unset.insert("FOO".into());
+        ov.set_var("FOO", "bar");
+        assert!(!ov.unset.contains("FOO"));
+        assert_eq!(ov.set.get("FOO").map(String::as_str), Some("bar"));
+        let mut both = EnvOverlay::default();
+        both.unset.insert("A".into());
+        both.set.insert("A".into(), "new".into());
+        both.set.insert("B".into(), "b".into());
+        let mut calls = Vec::new();
+        both.apply_with(|k, v| calls.push((k.to_string(), v.map(str::to_string))));
+        assert_eq!(calls, vec![("A".into(), None), ("A".into(), Some("new".into())), ("B".into(), Some("b".into()))]);
+        let mut k = EnvOverlay::default(); k.set_var("1BAD", "x");
+        assert!(matches!(k.validate(), Err(EnvError::InvalidKey(k)) if k == "1BAD"));
+        let mut v = EnvOverlay::default(); v.set_var("FOO", "a\nb");
+        assert!(matches!(v.validate(), Err(EnvError::InvalidValue(k)) if k == "FOO"));
+        let mut u = EnvOverlay::default(); u.unset.insert("with space".into());
+        assert!(matches!(u.validate(), Err(EnvError::InvalidKey(k)) if k == "with space"));
+    }
+
+    #[test]
+    fn overlay_load_save_roundtrip_and_errors() {
+        let dir = temp_dir("io");
+        let path = dir.join("env.toml");
+        let mut ov = EnvOverlay::default();
+        ov.set_var("EMPTY", "");
+        ov.set_var("SPECIAL", "a=b \"q\" \\ path; $HOME");
+        ov.unset.insert("GONE".into());
+        ov.save(&path).expect("save");
+        assert_eq!(EnvOverlay::load(&path).expect("load"), ov);
+        let mut overlap = EnvOverlay::default();
+        overlap.unset.insert("BOTH".into());
+        overlap.set.insert("BOTH".into(), "v".into());
+        let overlap_path = dir.join("overlap.toml");
+        overlap.save(&overlap_path).expect("save overlap");
+        let loaded = EnvOverlay::load(&overlap_path).expect("load overlap");
+        assert!(loaded.unset.is_empty(), "load must normalize overlap");
+        assert_eq!(loaded.set.get("BOTH").map(String::as_str), Some("v"));
+        assert_eq!(EnvOverlay::load(&dir.join("missing.toml")).unwrap(), EnvOverlay::default());
+        let bad_path = dir.join("bad.toml");
+        std::fs::write(&bad_path, "not valid = [\n").unwrap();
+        assert!(matches!(EnvOverlay::load(&bad_path), Err(EnvError::Toml(_))));
+        std::fs::write(&bad_path, "[set]\n\"1BAD\" = \"x\"\n").unwrap();
+        assert!(matches!(EnvOverlay::load(&bad_path), Err(EnvError::InvalidKey(_))));
+        std::fs::write(&bad_path, "[set]\nFOO = \"a\\nb\"\n").unwrap();
+        assert!(matches!(EnvOverlay::load(&bad_path), Err(EnvError::InvalidValue(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_rows_merges_sorts_and_ignores_orphan_unset() {
+        let base = BTreeMap::from([("A".into(), "1".into()), ("B".into(), "2".into())]);
+        let mut ov = EnvOverlay::default();
+        ov.set_var("A", "9");
+        ov.set_var("C", "new");
+        ov.unset.insert("B".into());
+        ov.unset.insert("ORPHAN".into());
+        let rows = build_rows(&base, &ov);
+        let summary: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.value.as_str(), r.kind)).collect();
+        assert_eq!(summary, vec![("A", "9", EnvRowKind::Overridden), ("B", "2", EnvRowKind::Unset), ("C", "new", EnvRowKind::New)]);
+    }
+
+    #[test]
+    fn editor_new_row_flow_and_bad_names() {
+        let mut ed = EnvEditor::open(BTreeMap::new(), EnvOverlay::default());
+        assert!(!ed.is_insert() && ed.handle_key(&kp(Key::Char('n'))) == EnvEditorAction::None);
+        assert!(ed.is_insert() && matches!(ed.insert.as_ref().unwrap().kind, InsertKind::NewName));
+        typ(&mut ed, "FOO");
+        assert_eq!(ed.handle_key(&kp(Key::Enter)), EnvEditorAction::None);
+        assert!(matches!(ed.insert.as_ref().unwrap().kind, InsertKind::NewValue { ref name } if name == "FOO"));
+        typ(&mut ed, "bar");
+        assert_eq!(ed.handle_key(&kp(Key::Enter)), EnvEditorAction::Commit);
+        assert!(!ed.is_insert());
+        assert_eq!(ed.overlay.set.get("FOO").map(String::as_str), Some("bar"));
+        let row = ed.selected_row().expect("selected row");
+        assert_eq!((row.name.as_str(), row.kind, ed.selected), ("FOO", EnvRowKind::New, 0));
+        for bad in ["1BAD", "with space", "FOO"] {
+            let mut ed = EnvEditor::open(BTreeMap::from([("FOO".into(), "1".into())]), EnvOverlay::default());
+            ed.handle_key(&kp(Key::Char('n')));
+            typ(&mut ed, bad);
+            assert_eq!(ed.handle_key(&kp(Key::Enter)), EnvEditorAction::None);
+            assert!(ed.is_insert(), "bad name accepted: {bad:?}");
+            assert!(matches!(ed.insert.as_ref().unwrap().kind, InsertKind::NewName));
+            assert!(ed.notice.is_some(), "missing notice for {bad:?}");
+            assert!(ed.overlay.set.is_empty() && ed.overlay.unset.is_empty());
+        }
+    }
+
+    #[test]
+    fn editor_insert_modes_and_multiline_value() {
+        let mut ed = EnvEditor::open(BTreeMap::from([("A".into(), "hello".into())]), EnvOverlay::default());
+        for (mode, before, typed, after) in [
+            ('i', "hello", "X", "Xhello"),
+            ('a', "Xhello", "Y", "XYhello"),
+            ('A', "XYhello", "!", "XYhello!"),
+            ('I', "XYhello!", "$", "$XYhello!"),
+        ] {
+            assert_eq!(ed.handle_key(&kp(Key::Char(mode))), EnvEditorAction::None);
+            assert!(ed.is_insert(), "mode {mode} did not enter insert");
+            let ins = ed.insert.as_ref().unwrap();
+            assert_eq!((ins.text.lines().join("").as_str(), &ins.kind), (before, &InsertKind::Value { index: 0 }), "mode {mode}");
+            typ(&mut ed, typed);
+            assert_eq!(ed.handle_key(&kp(Key::Esc)), EnvEditorAction::Commit);
+            assert!(!ed.is_insert());
+            assert_eq!(ed.selected_row().unwrap().value, after);
+            assert_eq!(ed.overlay.set.get("A").map(String::as_str), Some(after));
+        }
+        ed.reset_to(EnvOverlay::default());
+        ed.insert = Some(InsertState { kind: InsertKind::Value { index: 0 }, text: TextArea::from(["a\nb"]) });
+        assert_eq!(ed.handle_key(&kp(Key::Enter)), EnvEditorAction::None);
+        assert!(ed.is_insert() && ed.notice.is_some());
+        assert_eq!(ed.selected_row().unwrap().value, "hello");
+        assert_eq!(ed.overlay.set.get("A"), None);
+    }
+
+    #[test]
+    fn editor_dd_unset_restore_and_x() {
+        let base = BTreeMap::from([("A".into(), "1".into()), ("B".into(), "2".into())]);
+        let mut ed = EnvEditor::open(base, EnvOverlay::default());
+        assert_eq!(ed.handle_key(&kp(Key::Char('d'))), EnvEditorAction::None); assert!(ed.pending_d);
+        ed.handle_key(&kp(Key::Char('j'))); assert!(!ed.pending_d && ed.selected == 1);
+        ed.handle_key(&kp(Key::Char('d'))); assert!(ed.pending_d);
+        ed.handle_key(&kp(Key::Char('k')));
+        assert!(!ed.pending_d && ed.selected == 0 && ed.rows.len() == 2);
+        ed.handle_key(&kp(Key::Char('d')));
+        assert_eq!(ed.handle_key(&kp(Key::Char('d'))), EnvEditorAction::Commit);
+        assert!(!ed.pending_d && ed.overlay.unset.contains("A"));
+        let row = ed.selected_row().unwrap(); assert_eq!((row.name.as_str(), row.kind, row.value.as_str()), ("A", EnvRowKind::Unset, "1"));
+        assert_eq!(ed.handle_key(&kp(Key::Char('r'))), EnvEditorAction::Commit);
+        assert!(!ed.overlay.unset.contains("A"));
+        assert_eq!(ed.selected_row().unwrap().kind, EnvRowKind::Inherited);
+        ed.overlay.set_var("C", "3");
+        let ov = ed.overlay.clone(); ed.reset_to(ov);
+        ed.selected = ed.rows.iter().position(|r| r.name == "C").unwrap();
+        ed.handle_key(&kp(Key::Char('d')));
+        assert_eq!(ed.handle_key(&kp(Key::Char('d'))), EnvEditorAction::Commit);
+        assert!(!ed.rows.iter().any(|r| r.name == "C"));
+        assert!(!ed.overlay.set.contains_key("C") && !ed.overlay.unset.contains("C"));
+        let mut ed = EnvEditor::open(BTreeMap::from([("A".into(), "aé😀b".into())]), EnvOverlay::default());
+        ed.cursor_col = 1;
+        assert_eq!(ed.handle_key(&kp(Key::Char('x'))), EnvEditorAction::Commit);
+        assert_eq!(ed.selected_row().unwrap().value, "a😀b");
+        assert_eq!(ed.overlay.set.get("A").map(String::as_str), Some("a😀b"));
+        let mut ed = EnvEditor::open(BTreeMap::from([("E".into(), "".into())]), EnvOverlay::default());
+        assert_eq!(ed.handle_key(&kp(Key::Char('x'))), EnvEditorAction::None);
+        assert_eq!(ed.selected_row().unwrap().value, "");
+        assert!(ed.overlay.set.is_empty());
+    }
+
+    #[test]
+    fn editor_click_maps_cell_to_row_and_enters_insert() {
+        let base: BTreeMap<String, String> = [("A", "1"), ("B", "2"), ("C", "3")].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let mut ed = EnvEditor::open(base, EnvOverlay::default());
+        ed.list_rect = Rect { x: 5, y: 3, width: 20, height: 10 };
+        ed.scroll_start = 1;
+        assert!(!ed.click(4, 3) && !ed.click(5, 13));
+        assert!(!ed.is_insert() && ed.selected == 0);
+        assert!(ed.click(6, 4));
+        assert_eq!((ed.selected, ed.selected_row().unwrap().name.as_str()), (2, "C"));
+        assert!(ed.is_insert());
+        let ins = ed.insert.as_ref().unwrap(); assert_eq!((&ins.kind, ins.text.lines().join("").as_str()), (&InsertKind::Value { index: 2 }, "3"));
+    }
+
+    #[test]
+    fn app_palette_command_opens_env_editor() {
+        let _guard = crate::pty::lock_pty_tests();
+        let dir = temp_dir("app");
+        let cfg = Config {
+            source: Some(dir.join("config.toml")),
+            commands: crate::config::Commands { db: dir.join("commands.db").to_string_lossy().into_owned() }, ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (wake, _rx) = crossbeam_channel::unbounded::<()>();
+        let mut app = App::new(cfg, Some(dir.join("layout.toml")), rt.handle(), &wake, None, None, false).expect("app boots");
+        assert_eq!(app.mode(), Mode::Normal);
+        app.run_command(Command::EnvEditor);
+        assert_eq!(app.mode(), Mode::EnvEditor);
+        assert!(app.env_editor_mut().is_some());
+        for w in &mut app.workspaces { w.kill_all(); }
+        drop(app); rt.shutdown_background();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 mod keys_tests {
     #![allow(unused_imports)]
     use crate::keys::*;
@@ -4164,9 +4386,10 @@ mod layout_tests {
                 .unwrap();
             let handle = rt.handle().clone();
             let (wake, _rx) = crossbeam_channel::unbounded::<()>();
-            let mut ws = Workspace::new("main".into(), "", 200, &handle, &wake).expect("workspace");
-            ws.split(SplitDir::Vertical, "", 200, &handle).expect("split");
-            ws.split(SplitDir::Horizontal, "", 200, &handle).expect("split");
+            let env = crate::envcfg::EnvOverlay::default();
+            let mut ws = Workspace::new("main".into(), "", 200, &handle, &wake, &env).expect("workspace");
+            ws.split(SplitDir::Vertical, "", 200, &handle, &env).expect("split");
+            ws.split(SplitDir::Horizontal, "", 200, &handle, &env).expect("split");
             let original = ws.tree_layout();
 
             let file = LayoutFile::from_workspaces(std::slice::from_ref(&ws));
@@ -4183,7 +4406,7 @@ mod layout_tests {
 
             let loaded = LayoutFile::load(&path).expect("layout loads");
             assert_eq!(loaded.workspaces[0].dirs, file.workspaces[0].dirs);
-            let mut rebuilt = loaded.build("", 200, &handle, &wake);
+            let mut rebuilt = loaded.build("", 200, &handle, &wake, &env);
             assert_eq!(rebuilt.len(), 1);
             assert_eq!(rebuilt[0].name, "main");
             assert_eq!(rebuilt[0].tree_layout(), original);
@@ -4218,8 +4441,9 @@ mod layout_tests {
             std::fs::create_dir_all(&dir_a).unwrap();
             std::fs::create_dir_all(&dir_b).unwrap();
 
-            let mut ws = Workspace::new("main".into(), "", 200, &handle, &wake).expect("workspace");
-            ws.split(SplitDir::Vertical, "", 200, &handle).expect("split");
+            let env = crate::envcfg::EnvOverlay::default();
+            let mut ws = Workspace::new("main".into(), "", 200, &handle, &wake, &env).expect("workspace");
+            ws.split(SplitDir::Vertical, "", 200, &handle, &env).expect("split");
             let ids = ws.leaf_ids();
             assert_eq!(ids.len(), 2);
             ws.pane_mut(ids[0]).unwrap().set_cwd_for_test(dir_a.clone());
@@ -4227,14 +4451,14 @@ mod layout_tests {
 
             let file = LayoutFile::from_workspaces(std::slice::from_ref(&ws));
             assert_eq!(file.workspaces[0].dirs.len(), 2);
-            let mut rebuilt = file.build("", 200, &handle, &wake);
+            let mut rebuilt = file.build("", 200, &handle, &wake, &env);
             assert_eq!(rebuilt.len(), 1);
             let got = rebuilt[0].leaf_cwds();
             assert_eq!(got, vec![dir_a.clone(), dir_b.clone()]);
             // A gone directory falls back instead of failing the restore.
             let mut missing = file.clone();
             missing.workspaces[0].dirs[0] = base.join("gone-missing").to_string_lossy().into_owned();
-            let mut rebuilt2 = missing.build("", 200, &handle, &wake);
+            let mut rebuilt2 = missing.build("", 200, &handle, &wake, &env);
             assert_eq!(rebuilt2.len(), 1);
             let fallback = std::env::current_dir().unwrap();
             assert_eq!(rebuilt2[0].leaf_cwds()[0], fallback);
@@ -7939,13 +8163,14 @@ mod pty_tests {
                 .unwrap();
             let (wake, _rx) = crossbeam_channel::unbounded::<()>();
             let dir = temp_dir("spawn-in");
-            let mut pane = Pane::spawn_in(0, "", 200, rt.handle(), &wake, &dir).expect("spawn in dir");
+            let env = crate::envcfg::EnvOverlay::default();
+            let mut pane = Pane::spawn_in(0, "", 200, rt.handle(), &wake, &dir, &env).expect("spawn in dir");
             assert_eq!(pane.cwd(), dir.as_path());
             pane.kill();
 
             let missing = dir.join("gone-missing");
             let mut fallback =
-                Pane::spawn_in(1, "", 200, rt.handle(), &wake, &missing).expect("spawn falls back");
+                Pane::spawn_in(1, "", 200, rt.handle(), &wake, &missing, &env).expect("spawn falls back");
             assert_eq!(
                 fallback.cwd(),
                 std::env::current_dir().unwrap().as_path()

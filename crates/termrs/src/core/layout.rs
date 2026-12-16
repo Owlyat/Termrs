@@ -143,13 +143,14 @@ impl LayoutFile {
         scrollback: usize,
         rt: &tokio::runtime::Handle,
         wake: &crossbeam_channel::Sender<()>,
+        env: &crate::envcfg::EnvOverlay,
     ) -> Vec<Workspace> {
         self.workspaces
             .iter()
             .filter_map(|w| {
                 let dirs: Vec<std::path::PathBuf> =
                     w.dirs.iter().map(std::path::PathBuf::from).collect();
-                match Workspace::from_layout(&w.name, &w.tree, &dirs, shell, scrollback, rt, wake) {
+                match Workspace::from_layout(&w.name, &w.tree, &dirs, shell, scrollback, rt, wake, env) {
                 Ok(ws) => Some(ws),
                 Err(e) => {
                     eprintln!("termrs: cannot restore workspace {}: {e}", w.name);
