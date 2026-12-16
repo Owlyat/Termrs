@@ -21,7 +21,7 @@ use crate::config::CursorShape;
 
 use crate::app::{App, HelpRow};
 use crate::config::FxKind;
-use crate::image_gpu::Dot;
+use crate::image_gpu::{BRAILLE_DOT_FILL, Dot};
 use crate::workspace::{Node, SplitDir};
 
 use std::sync::Arc;
@@ -421,10 +421,6 @@ fn normalize_placeholder_cells(buf: &mut ratatui::buffer::Buffer, area: Rect) {
     }
 }
 
-/// Fraction of a braille sub-cell a dot fills (leaves a thin, even gap like a
-/// real font so rows/columns read as a grid instead of a solid slab).
-const BRAILLE_DOT_FILL: f32 = 0.85;
-
 /// Braille dot `bit` (0..=7) to its `(column, row)` inside the 2×4 cell.
 pub(crate) fn braille_dot_cell(bit: u8) -> (u8, u8) {
     match bit {
@@ -520,8 +516,10 @@ pub(crate) fn srgb_to_linear(rgb: [u8; 3]) -> [f32; 4] {
 /// Font braille glyphs do not fill their cell (advance/line-height and glyph
 /// coverage differ per font), so stacking them leaves inconsistent gaps
 /// between rows. Instead each set dot becomes a small quad, placed on the
-/// regular 2×4 sub-grid so the spacing is perfectly uniform in every
-/// direction. The font glyph is blanked so only the quads show.
+/// regular 2×4 sub-grid of the full terminal grid; the GPU post-processor
+/// snaps those quads to whole physical pixels (see `image_gpu::snapped_dot_ndc`)
+/// so every dot has the same size and even gaps. The font glyph is blanked so
+/// only the quads show.
 pub(crate) fn collect_braille(
     buf: &mut ratatui::buffer::Buffer,
     inner: Rect,

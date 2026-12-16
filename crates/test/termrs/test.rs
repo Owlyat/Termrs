@@ -5286,7 +5286,7 @@ mod ui_tests {
     use crate::config::CursorShape;
     use crate::app::{App, HelpRow};
     use crate::config::FxKind;
-    use crate::image_gpu::Dot;
+    use crate::image_gpu::{Dot, snapped_dot_ndc};
     use crate::workspace::{Node, SplitDir};
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -5476,6 +5476,174 @@ mod ui_tests {
             );
             assert_eq!(out.lock().unwrap().len(), 0);
             assert_eq!(buf[(3, 0)].symbol(), "\u{28FF}");
+        }
+
+        /// Decode a snapped NDC quad back to pixel edges `(left, top, right,
+        /// bottom)` for assertions.
+        fn braille_px_box(ndc: [f32; 4], sw: f32, sh: f32) -> (f32, f32, f32, f32) {
+            let s = snapped_dot_ndc(ndc, sw, sh);
+            (
+                (s[0] + 1.0) * 0.5 * sw,
+                (1.0 - s[1]) * 0.5 * sh,
+                (s[2] + 1.0) * 0.5 * sw,
+                (1.0 - s[3]) * 0.5 * sh,
+            )
+        }
+
+        fn assert_whole_px(v: f32) {
+            assert!(
+                (v - v.round()).abs() < 1e-3,
+                "expected a whole pixel edge, got {v}"
+            );
+        }
+
+        /// Non-square-pixel cell stretch must not give neighbouring dots
+        /// different sizes or uneven gaps: snapped quads share one integer
+        /// width/height, stay >=1 px apart, and sit on the 2x4 cell grid.
+        #[test]
+        fn braille_dots_snap_to_uniform_pixels() {
+            use ratatui::buffer::Buffer;
+            let (cols, rows) = (98u16, 30u16);
+            let (sw, sh) = (1280.0f32, 800.0f32);
+            let cell_w = sw / cols as f32;
+            let cell_h = sh / rows as f32;
+            let mut buf = Buffer::empty(Rect::new(0, 0, cols, rows));
+            for y in 0..rows {
+                for x in 0..cols {
+                    buf[(x, y)]
+                        .set_symbol("\u{28FF}")
+                        .set_fg(Color::Green)
+                        .set_bg(Color::Black);
+                }
+            }
+            let out: Arc<Mutex<Vec<Dot>>> = Arc::new(Mutex::new(Vec::new()));
+            collect_braille(
+                &mut buf,
+                Rect::new(0, 0, cols, rows),
+                Rect::new(0, 0, cols, rows),
+                &out,
+                test_theme().fg,
+            );
+            let dots = out.lock().unwrap();
+            assert_eq!(dots.len(), cols as usize * rows as usize * 8);
+            let mut size: Option<(f32, f32)> = None;
+            for (i, d) in dots.iter().enumerate() {
+                let cell_idx = i / 8;
+                let bit = (i % 8) as u8;
+                let cx = cell_idx % cols as usize;
+                let cy = cell_idx / cols as usize;
+                let (left, top, right, bottom) = braille_px_box(d.ndc, sw, sh);
+                assert_whole_px(left);
+                assert_whole_px(top);
+                assert_whole_px(right);
+                assert_whole_px(bottom);
+                let (w, h) = ((right - left).round(), (bottom - top).round());
+                assert!(w >= 1.0 && h >= 1.0, "empty dot at bit {bit}");
+                match size {
+                    None => size = Some((w, h)),
+                    Some((ew, eh)) => {
+                        assert_eq!((w, h), (ew, eh), "dot size varies at cell ({cx},{cy})");
+                    }
+                }
+                // Centers stay within half a pixel of the ideal 2x4 sub-grid.
+                let (dx, dy) = braille_dot_cell(bit);
+                let ideal_cx = (cx as f32 + (dx as f32 + 0.5) * 0.5) * cell_w;
+                let ideal_cy = (cy as f32 + (dy as f32 + 0.5) * 0.25) * cell_h;
+                let got_cx = (left + right) * 0.5;
+                let got_cy = (top + bottom) * 0.5;
+                assert!((got_cx - ideal_cx).abs() <= 0.5 + 1e-3);
+                assert!((got_cy - ideal_cy).abs() <= 0.5 + 1e-3);
+                // Neighbouring dots in the cell leave at least one blank pixel.
+                let base = cell_idx * 8;
+                let right_bit = match bit {
+                    0 => Some(3),
+                    1 => Some(4),
+                    2 => Some(5),
+                    6 => Some(7),
+                    _ => None,
+                };
+                let down_bit = match bit {
+                    0 => Some(1),
+                    1 => Some(2),
+                    3 => Some(4),
+                    4 => Some(5),
+                    _ => None,
+                };
+                if let Some(rb) = right_bit {
+                    let (l1, _, _, _) = braille_px_box(dots[base + rb].ndc, sw, sh);
+                    assert!(l1 - right >= 1.0 - 1e-3, "horizontal dots touch at cell ({cx},{cy})");
+                }
+                if let Some(db) = down_bit {
+                    let (_, t1, _, _) = braille_px_box(dots[base + db].ndc, sw, sh);
+                    assert!(t1 - bottom >= 1.0 - 1e-3, "vertical dots touch at cell ({cx},{cy})");
+                }
+            }
+            let (w, h) = size.unwrap();
+            // The 2:1 cell gives square dots; the stretched cell (2.04:1) still
+            // yields the same integer size in both axes here.
+            assert_eq!(w, 5.0);
+            assert_eq!(h, 5.0);
+        }
+
+        /// A single cell's eight dots map to the right braille sub-grid
+        /// positions after pixel snapping, inside their cell, and an exact
+        /// 2:1 pixel cell yields uniform square dots.
+        #[test]
+        fn braille_eight_dots_map_inside_cell() {
+            use ratatui::buffer::Buffer;
+            let (cols, rows) = (100u16, 20u16);
+            let (sw, sh) = (1000.0f32, 400.0f32);
+            let (cell_w, cell_h) = (10.0f32, 20.0f32);
+            let mut buf = Buffer::empty(Rect::new(0, 0, cols, rows));
+            buf[(7, 5)].set_symbol("\u{28FF}").set_fg(Color::Green);
+            let out: Arc<Mutex<Vec<Dot>>> = Arc::new(Mutex::new(Vec::new()));
+            collect_braille(
+                &mut buf,
+                Rect::new(0, 0, cols, rows),
+                Rect::new(0, 0, cols, rows),
+                &out,
+                test_theme().fg,
+            );
+            let dots = out.lock().unwrap();
+            assert_eq!(dots.len(), 8);
+            for (bit, d) in dots.iter().enumerate() {
+                let (dx, dy) = braille_dot_cell(bit as u8);
+                let (left, top, right, bottom) =
+                    braille_px_box(d.ndc, sw, sh);
+                assert_eq!(((right - left).round(), (bottom - top).round()), (4.0, 4.0));
+                let ideal_cx = (7.0 + (dx as f32 + 0.5) * 0.5) * cell_w;
+                let ideal_cy = (5.0 + (dy as f32 + 0.5) * 0.25) * cell_h;
+                assert!(((left + right) * 0.5 - ideal_cx).abs() <= 0.5 + 1e-3);
+                assert!(((top + bottom) * 0.5 - ideal_cy).abs() <= 0.5 + 1e-3);
+                assert!(left >= 7.0 * cell_w - 0.5);
+                assert!(right <= 8.0 * cell_w + 0.5);
+                assert!(top >= 5.0 * cell_h - 0.5);
+                assert!(bottom <= 6.0 * cell_h + 0.5);
+            }
+        }
+
+        /// Braille cells hidden under an overlay (already replaced by the
+        /// overlay's symbol before collection) stay untouched and emit no dots.
+        #[test]
+        fn braille_under_overlay_not_collected() {
+            use ratatui::buffer::Buffer;
+            let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
+            buf[(0, 0)]
+                .set_symbol("\u{28FF}")
+                .set_fg(Color::Green)
+                .set_bg(Color::Black);
+            buf[(1, 0)].set_symbol("│").set_fg(Color::White);
+            let out: Arc<Mutex<Vec<Dot>>> = Arc::new(Mutex::new(Vec::new()));
+            collect_braille(
+                &mut buf,
+                Rect::new(1, 0, 1, 1),
+                Rect::new(0, 0, 2, 1),
+                &out,
+                test_theme().fg,
+            );
+            assert_eq!(out.lock().unwrap().len(), 0);
+            assert_eq!(buf[(1, 0)].symbol(), "│");
+            assert_eq!(buf[(0, 0)].symbol(), "\u{28FF}");
         }
 }
 
