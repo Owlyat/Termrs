@@ -50,6 +50,8 @@ mod pty;
 mod ansi;
 #[path = "term/kitty.rs"]
 mod kitty;
+#[path = "term/sixel.rs"]
+mod sixel;
 #[path = "term/scrollback.rs"]
 mod scrollback;
 #[path = "render/window.rs"]

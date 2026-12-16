@@ -180,11 +180,10 @@ pub(crate) const CELL_SIZE: &[u8] = b"\x1b[16t";
 
 /// Primary device-attributes request (`CSI 0 c` / `CSI c`, DA1). TUIs (yazi)
 /// probe with this and stop waiting once it is answered. The reply advertises
-/// a VT220 with color (`62;22`) and deliberately omits sixel (`4`), which
-/// termrs cannot draw; `attrs.contains(&4)` would make a client send sixel.
+/// a VT220 with color (`62;22`) and sixel graphics (`4`).
 const DA1: &[u8] = b"\x1b[0c";
 const DA1_BARE: &[u8] = b"\x1b[c";
-const DA1_REPLY: &[u8] = b"\x1b[?62;22c";
+const DA1_REPLY: &[u8] = b"\x1b[?62;22;4c";
 
 /// Terminal dark/light probes. `CSI ? 996 n` queries the current scheme,
 /// `DECSET 2031` enables update reports, and `OSC 11 ; ?` asks the background
