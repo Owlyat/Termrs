@@ -636,32 +636,77 @@ fn collect_auto_fallbacks_with_metrics(
         .collect()
 }
 
-/// Glyph-fallback fonts: Nerd Font icons / symbol coverage.
+/// Glyph-fallback fonts: Nerd Font icons / symbol / emoji / CJK coverage.
+///
+/// Ordering matters because [`MAX_AUTO_FALLBACKS`] takes the first readable
+/// candidates: monospace Nerd fonts first, then emoji/symbol fonts, then CJK,
+/// then extra Nerd Fonts. That keeps CJK from being systematically evicted on
+/// systems with many optional Nerd Font files installed.
 pub(crate) fn fallback_candidates() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut push = |p: &str| out.push(std::path::PathBuf::from(p));
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        for f in [
-            "JetBrainsMonoNerdFont-Regular.ttf",
-            "JetBrainsMonoNerdFontMono-Regular.ttf",
-            "JetBrainsMonoNLNerdFont-Regular.ttf",
-            "CascadiaCode.ttf",
-        ] {
-            push(&format!("{local}\\Microsoft\\Windows\\Fonts\\{f}"));
+
+    // Monospace Nerd Fonts in per-user font folders (existing candidates first).
+    for var in ["LOCALAPPDATA", "APPDATA"] {
+        if let Ok(base) = std::env::var(var) {
+            for f in [
+                "JetBrainsMonoNerdFont-Regular.ttf",
+                "JetBrainsMonoNerdFontMono-Regular.ttf",
+                "JetBrainsMonoNLNerdFont-Regular.ttf",
+                "CascadiaCode.ttf",
+            ] {
+                push(&format!("{base}\\Microsoft\\Windows\\Fonts\\{f}"));
+            }
         }
     }
     if let Ok(root) = std::env::var("SYSTEMROOT") {
         push(&format!("{root}\\Fonts\\seguiemj.ttf")); // emoji
         push(&format!("{root}\\Fonts\\seguisym.ttf")); // symbols
+        // CJK scripts (Simplified/Traditional Chinese, Japanese, Korean).
+        for f in ["msyh.ttc", "simsun.ttc", "YuGothM.ttc", "malgun.ttf"] {
+            push(&format!("{root}\\Fonts\\{f}"));
+        }
     }
+    // Additional Nerd Font / PUA symbol files, lower priority than CJK.
+    for var in ["LOCALAPPDATA", "APPDATA"] {
+        if let Ok(base) = std::env::var(var) {
+            for f in [
+                "CaskaydiaCoveNerdFont-Regular.ttf",
+                "CaskaydiaMonoNerdFont-Regular.ttf",
+                "FiraCodeNerdFont-Regular.ttf",
+                "SymbolsNerdFont-Regular.ttf",
+            ] {
+                push(&format!("{base}\\Microsoft\\Windows\\Fonts\\{f}"));
+            }
+        }
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         push("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf");
         push("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+        // Emoji / symbol fonts.
+        push("/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf");
+        push("/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf");
+        push("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf");
+        push("/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf");
+        push("/usr/share/fonts/truetype/symbola/Symbola.ttf");
+        // CJK / broad-coverage fonts.
+        push("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc");
+        push("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc");
+        push("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc");
+        push("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc");
+        push("/usr/share/fonts/truetype/unifont/unifont.ttf");
     }
     #[cfg(target_os = "macos")]
     {
         push("/System/Library/Fonts/Apple Color Emoji.ttc");
+        // Symbols then CJK.
+        push("/System/Library/Fonts/Apple Symbols.ttf");
+        push("/System/Library/Fonts/PingFang.ttc");
+        push("/System/Library/Fonts/Hiragino Sans GB.ttc");
+        push("/System/Library/Fonts/STHeiti Light.ttc");
+        push("/System/Library/Fonts/Supplemental/Arial Unicode.ttf");
     }
     out
 }
