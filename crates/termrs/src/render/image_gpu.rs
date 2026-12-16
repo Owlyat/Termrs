@@ -94,6 +94,8 @@ pub struct ImagePostProcessor {
     overlay: Option<Layer>,
     /// Kitty graphics images for the visible panes, uploaded and cached by key.
     graphics: Vec<GraphicLayer>,
+    /// False while a menu/modal overlay covers pane cells; textures stay cached.
+    graphics_visible: bool,
     /// Uploaded textures keyed by image identity, shared by all visible runs.
     graphic_textures: HashMap<u64, Arc<wgpu::Texture>>,
     /// Graphics handed over by the window host, applied on the next `process`.
@@ -323,6 +325,11 @@ impl ImagePostProcessor {
         self.rect = None;
         self.overlay = None;
         self.pending_overlay = None;
+    }
+
+    /// Hide/show the pane graphics draw stage without dropping cached textures.
+    pub fn set_graphics_visible(&mut self, visible: bool) {
+        self.graphics_visible = visible;
     }
 
     /// Replace the kitty graphics set (per frame). Unchanged images are reused
@@ -655,6 +662,7 @@ impl PostProcessor for ImagePostProcessor {
             backdrop: None,
             overlay: None,
             graphics: Vec::new(),
+            graphics_visible: true,
             graphic_textures: HashMap::new(),
             pending_graphics: None,
             cursor: None,
@@ -781,7 +789,7 @@ impl PostProcessor for ImagePostProcessor {
                 pass.draw(0..braille_count, 0..1);
             }
         // 3b. Kitty graphics (images hosted programs drew), over the text.
-        if !self.graphics.is_empty() {
+        if self.graphics_visible && !self.graphics.is_empty() {
             pass.set_pipeline(&self.image.pipeline);
             for g in &self.graphics {
                 if g.rect.2 > 0.5 && g.rect.3 > 0.5 {

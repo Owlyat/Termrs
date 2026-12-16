@@ -857,9 +857,9 @@ impl TermrsWindow {
                 return;
             }
         };
-        let collected = match self.app.as_ref() {
-            Some(app) => app.graphics(),
-            None => Vec::new(),
+        let (collected, visible) = match self.app.as_ref() {
+            Some(app) => (app.graphics(), !app.covers_pane_graphics()),
+            None => (Vec::new(), true),
         };
         let graphics: Vec<crate::image_gpu::Graphic> = collected
             .into_iter()
@@ -882,10 +882,9 @@ impl TermrsWindow {
             })
             .collect();
         if let Some(terminal) = self.terminal.as_mut() {
-            terminal
-                .backend_mut()
-                .post_processor_mut()
-                .set_graphics(graphics);
+            let processor = terminal.backend_mut().post_processor_mut();
+            processor.set_graphics(graphics);
+            processor.set_graphics_visible(visible);
         }
     }
 
