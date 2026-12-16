@@ -24,6 +24,8 @@
 // main loops / event handling → secondary handlers → private helpers.
 #[path = "core/app.rs"]
 mod app;
+#[path = "core/overlays.rs"]
+mod overlays;
 #[path = "core/workspace.rs"]
 mod workspace;
 #[path = "core/layout.rs"]
