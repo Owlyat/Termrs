@@ -28,11 +28,17 @@ use std::sync::Mutex;
 // entry (backdrop→text→braille→overlay→cursor order is load-bearing) →
 // §7 NDC/upload helpers. Do not reorder the draw stages.
 
+/// Fraction of a braille sub-cell a dot fills (leaves a thin, even gap like a
+/// real font so rows/columns read as a grid instead of a solid slab).
+pub(crate) const BRAILLE_DOT_FILL: f32 = 0.85;
+
 /// One braille dot quad, in normalised device coordinates. Braille cells are
 /// drawn as geometry (see `ui::collect_braille`) instead of as a font glyph,
 /// because font braille glyphs only cover part of their cell and leave
 /// inconsistent row/column gaps. `ndc` is `[x0, y0, x1, y1]` with `y0` above
-/// `y1`; `color` is linear RGBA (the surface sRGB-encodes on write).
+/// `y1`; the ideal cell-grid quad is snapped to whole physical pixels when
+/// packed for the GPU ([`snapped_dot_ndc`]); `color` is linear RGBA (the
+/// surface sRGB-encodes on write).
 #[derive(Clone, Copy, Default)]
 pub struct Dot {
     pub ndc: [f32; 4],
@@ -528,15 +534,16 @@ impl ImagePostProcessor {
     }
 
     /// Pack the current braille dot list into raw vertex bytes: six vertices
-    /// per quad, each `pos: [f32;2]` + `color: [f32;4]`.
-    fn braille_vertex_bytes(&self) -> Vec<u8> {
+    /// per quad, each `pos: [f32;2]` + `color: [f32;4]`. `sw`/`sh` are the
+    /// surface size in physical pixels, used to pixel-snap the quads.
+    fn braille_vertex_bytes(&self, sw: f32, sh: f32) -> Vec<u8> {
         let dots = match self.braille_dots.lock() {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
         let mut out = Vec::with_capacity(dots.len() * 6 * BRAILLE_VERTEX_BYTES);
         for d in dots.iter() {
-            let [x0, y0, x1, y1] = d.ndc;
+            let [x0, y0, x1, y1] = snapped_dot_ndc(d.ndc, sw, sh);
             let verts = [
                 [x0, y0],
                 [x1, y0],
@@ -560,6 +567,57 @@ impl ImagePostProcessor {
 
 /// Bytes per braille vertex (`pos` 2×f32 + `color` 4×f32).
 const BRAILLE_VERTEX_BYTES: usize = 24;
+
+/// Integer dot size in physical pixels for a sub-cell pitch of `pitch` px.
+/// Keeps at least a one-pixel gap so neighbouring dots never touch.
+fn braille_dot_px(pitch: f32) -> f32 {
+    if !pitch.is_finite() || pitch <= 0.0 {
+        return 1.0;
+    }
+    let gap = (pitch * (1.0 - BRAILLE_DOT_FILL)).round().max(1.0);
+    // Small epsilon: pitch/dot round-trips through NDC can land at 3.99999
+    // for an exact 4px dot.
+    (pitch - gap + 1e-3).floor().max(1.0)
+}
+
+/// Snap a braille dot's ideal NDC quad to whole physical pixels on the
+/// surface (`sw` × `sh`).
+///
+/// `collect_braille` places dots on the cell sub-grid in normalised
+/// coordinates. Unless that grid lands exactly on whole pixels, the
+/// rasteriser gives neighbouring dots different widths/heights and uneven
+/// gaps. Here each dot gets one uniform integer pixel size (from the actual
+/// stretched cell pitch, via the ideal dot size) and an integer top-left
+/// edge, so every dot renders the same size at an even pitch.
+pub(crate) fn snapped_dot_ndc(ndc: [f32; 4], sw: f32, sh: f32) -> [f32; 4] {
+    if !sw.is_finite() || !sh.is_finite() || sw <= 0.0 || sh <= 0.0 {
+        return ndc;
+    }
+    // NDC -> physical pixels, top-left origin (y down).
+    let px0 = (ndc[0] + 1.0) * 0.5 * sw;
+    let px1 = (ndc[2] + 1.0) * 0.5 * sw;
+    let py0 = (1.0 - ndc[1]) * 0.5 * sh;
+    let py1 = (1.0 - ndc[3]) * 0.5 * sh;
+    let dot_w = px1 - px0;
+    let dot_h = py1 - py0;
+    if !dot_w.is_finite() || !dot_h.is_finite() || dot_w <= 0.0 || dot_h <= 0.0 {
+        return ndc;
+    }
+    let w = braille_dot_px(dot_w / BRAILLE_DOT_FILL);
+    let h = braille_dot_px(dot_h / BRAILLE_DOT_FILL);
+    let cx = (px0 + px1) * 0.5;
+    let cy = (py0 + py1) * 0.5;
+    let left = (cx - w * 0.5).round();
+    let top = (cy - h * 0.5).round();
+    let right = left + w;
+    let bottom = top + h;
+    [
+        left / sw * 2.0 - 1.0,
+        1.0 - top / sh * 2.0,
+        right / sw * 2.0 - 1.0,
+        1.0 - bottom / sh * 2.0,
+    ]
+}
 
 /// `ndc + (alpha, premultiplied) + uv` packed as three 16-byte vec4s.
 fn params2_bytes(ndc: &[f32; 4], alpha: f32, premult: f32, uv: &[f32; 4]) -> [u8; 48] {
@@ -717,7 +775,7 @@ impl PostProcessor for ImagePostProcessor {
 
         // Braille dots are solid quads drawn over the text (the UI blanks the
         // font glyphs). Uploaded through a cached, growable vertex buffer.
-        let braille_bytes = self.braille_vertex_bytes();
+        let braille_bytes = self.braille_vertex_bytes(sw, sh);
         let braille_count = (braille_bytes.len() / BRAILLE_VERTEX_BYTES) as u32;
         if braille_count > 0 {
             if self.braille_buffer.is_none() || self.braille_cap < braille_bytes.len() {
