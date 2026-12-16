@@ -256,6 +256,10 @@ pub struct KittyStore {
     full_cells: RefCell<FullCellMap>,
     /// Source crop of each image's virtual placement, applied to placeholder UV.
     virtual_crop: HashMap<u32, [u32; 4]>,
+    /// Oversized/incomplete DCS: drop bytes until the next ST terminator.
+    discard_dcs: bool,
+    /// Previous discard chunk ended on ESC (ST `ESC \` split across reads).
+    discard_esc: bool,
 }
 
 impl KittyStore {
@@ -272,6 +276,33 @@ impl KittyStore {
     /// is anchored to the cursor at the exact point its sequence is written,
     /// so the parser must have processed everything before it first.
     pub fn feed(&mut self, bytes: &[u8], parser: &mut vt100::Parser) -> Vec<u8> {
+        let mut bytes = bytes;
+        if self.discard_dcs {
+            if self.discard_esc {
+                self.discard_esc = false;
+                if let Some(rest) = bytes.strip_prefix(b"\\") {
+                    self.discard_dcs = false;
+                    bytes = rest;
+                } else if bytes.first() == Some(&0x18) || bytes.first() == Some(&0x1a) {
+                    self.discard_dcs = false;
+                    bytes = bytes.get(1..).unwrap_or(&[]);
+                }
+            }
+            if self.discard_dcs {
+                match find_dcs_end(bytes) {
+                    Some(DcsEnd::St(end, term)) | Some(DcsEnd::Abort(end, term)) => {
+                        self.discard_dcs = false;
+                        bytes = bytes.get(end.saturating_add(term)..).unwrap_or(&[]);
+                    }
+                    None => {
+                        if bytes.last() == Some(&0x1b) {
+                            self.discard_esc = true;
+                        }
+                        return Vec::new();
+                    }
+                }
+            }
+        }
         let mut data = std::mem::take(&mut self.buffer);
         data.extend_from_slice(bytes);
         let mut replies = Vec::new();
@@ -283,25 +314,37 @@ impl KittyStore {
             match kind {
                 Start::No => i += 1,
                 // A possible OSC-1337 head split mid-prefix: wait for more.
-                Start::OscMaybe => {
+                Start::OscMaybe | Start::DcsMaybe => {
                     complete = false;
                     break;
                 }
-                Start::Apc | Start::Osc => {
+                Start::Apc | Start::Osc | Start::Dcs => {
                     parser.process(&data[fed..i]);
                     // Images are placed on the screen that is active when they
                     // arrive, so settle the screen state before handling them.
                     self.sync_screen(parser.screen());
                     fed = i;
-                    match find_string_end(&data[i + 2..]) {
-                        Some((end, term)) => {
+                    let found = if matches!(kind, Start::Dcs) {
+                        find_dcs_end(&data[i + 2..]).map(|e| match e {
+                            DcsEnd::St(end, term) => (end, term, false),
+                            DcsEnd::Abort(end, term) => (end, term, true),
+                        })
+                    } else {
+                        find_string_end(&data[i + 2..]).map(|(end, term)| (end, term, false))
+                    };
+                    match found {
+                        Some((end, term, cancelled)) => {
                             let body = &data[i + 2..i + 2 + end];
                             let cursor = parser.screen().cursor_position();
-                            match kind {
-                                Start::Apc => {
-                                    self.handle_apc(body, cursor, parser, &mut replies)
+                            if !cancelled {
+                                match kind {
+                                    Start::Apc => {
+                                        self.handle_apc(body, cursor, parser, &mut replies)
+                                    }
+                                    Start::Osc => self.handle_osc(body, cursor, parser),
+                                    Start::Dcs => self.handle_dcs(body, cursor, parser),
+                                    _ => {}
                                 }
-                                _ => self.handle_osc(body, cursor, parser),
                             }
                             i += 2 + end + term;
                             fed = i;
@@ -328,6 +371,10 @@ impl KittyStore {
         self.sync_screen(parser.screen());
         self.buffer = data[tail..].to_vec();
         if self.buffer.len() > MAX_APC {
+            if self.buffer.get(..2) == Some(&[0x1b, b'P'][..]) {
+                self.discard_dcs = true;
+                self.discard_esc = false;
+            }
             self.buffer.clear();
         }
         replies
@@ -604,6 +651,63 @@ impl KittyStore {
         let img = images.get(&p.image_id)?;
         let (cols, rows) = placement_cells(p.cols, p.rows, img.width, img.height, cell_px);
         Some((p.col, p.row, cols, rows))
+    }
+
+    /// Handle a complete DCS sixel body (`[P1;P2;P3]q<data>`).
+    fn handle_dcs(&mut self, body: &[u8], cursor: (u16, u16), parser: &mut vt100::Parser) {
+        let Some(img) = crate::sixel::decode(body) else {
+            log::debug!(
+                "sixel: decode rejected {} bytes head={:?}",
+                body.len(),
+                String::from_utf8_lossy(&body[..body.len().min(32)])
+            );
+            return;
+        };
+        let (width, height, rgba) = (img.width, img.height, img.rgba);
+        if width == 0 || height == 0 {
+            return;
+        }
+        let id = self.fresh_direct_id();
+        self.store_direct(id, width, height, rgba);
+        let (row, col) = cursor;
+        let (screen_rows, screen_cols) = parser.screen().size();
+        if screen_rows == 0 || screen_cols == 0 {
+            return;
+        }
+        let (cols, rows) = resolve_iterm_cells(
+            DimSpec::Auto,
+            DimSpec::Auto,
+            width,
+            height,
+            self.cell_px(),
+            (screen_rows, screen_cols),
+        );
+        // One image per cell position: a redraw replaces the previous one.
+        self.placements.retain(|p| !(p.col == col && p.row == row));
+        let marker = marker_color(id);
+        self.placements.push(Placement {
+            image_id: id,
+            placement_id: 0,
+            col,
+            row,
+            cols,
+            rows,
+            crop: [0, 0, 0, 0],
+            z: 0,
+            alt: self.alt_screen,
+            marker: Some(marker),
+        });
+        Self::stamp(parser, col, row, cols, rows, marker);
+        let placed_rows = rows.min(screen_rows.saturating_sub(row)).max(1);
+        let target_row = row
+            .saturating_add(placed_rows)
+            .min(screen_rows.saturating_sub(1));
+        let seq = format!("\x1b[{};1H", target_row.saturating_add(1));
+        parser.process(seq.as_bytes());
+        if self.placements.len() > MAX_IMAGES {
+            self.placements.remove(0);
+        }
+        log::debug!("sixel: image {id} {width}x{height} at ({col},{row})");
     }
 
     /// Handle one iTerm2 inline-image sequence (`1337;File=<args>:<base64>`).
@@ -1228,6 +1332,10 @@ enum Start {
     Osc,
     /// An `ESC ]` that might become the `1337;File=` head with more bytes.
     OscMaybe,
+    /// Sixel DCS (`ESC P <params> q ... ST`).
+    Dcs,
+    /// An `ESC P` prefix that could still become a sixel DCS.
+    DcsMaybe,
 }
 
 /// Prefix that distinguishes the iTerm2 image OSC from other OSC sequences.
@@ -1244,6 +1352,11 @@ fn graphics_start(data: &[u8]) -> Start {
             Some(true) => Start::Osc,
             Some(false) => Start::No,
             None => Start::OscMaybe,
+        },
+        b'P' => match crate::sixel::classify_rest(&data[2..]) {
+            crate::sixel::Prefix::Yes => Start::Dcs,
+            crate::sixel::Prefix::Maybe => Start::DcsMaybe,
+            crate::sixel::Prefix::No => Start::No,
         },
         _ => Start::No,
     }
@@ -1361,6 +1474,28 @@ fn resolve_iterm_cells(
         (None, None) => (div_ceil_u128(iw, cell_w), div_ceil_u128(ih, cell_h)),
     };
     (clamp_u16(cols), clamp_u16(rows))
+}
+
+/// How a DCS control string ended.
+enum DcsEnd {
+    /// ST (`ESC \`) or C1 `0x9c`.
+    St(usize, usize),
+    /// CAN/SUB cancellation byte.
+    Abort(usize, usize),
+}
+
+/// Locate the end of a DCS string: ST (`ESC \` / `0x9c`) or CAN/SUB abort.
+fn find_dcs_end(s: &[u8]) -> Option<DcsEnd> {
+    let mut j = 0usize;
+    while j < s.len() {
+        match s[j] {
+            0x9c => return Some(DcsEnd::St(j, 1)),
+            0x18 | 0x1a => return Some(DcsEnd::Abort(j, 1)),
+            0x1b if s.get(j + 1) == Some(&b'\\') => return Some(DcsEnd::St(j, 2)),
+            _ => j = j.saturating_add(1),
+        }
+    }
+    None
 }
 
 /// Locate the end of an APC string, returning `(payload_len, terminator_len)`.

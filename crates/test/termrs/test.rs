@@ -8210,6 +8210,266 @@ mod kitty_tests {
                 )
                 .is_empty());
         }
+
+        // ---- Sixel (DCS ESC P ... q ... ST) ----
+
+        const SIXEL_MIN: &[u8] = b"\x1bPq#1;2;100;0;0~\x1b\\";
+
+        #[test]
+        fn sixel_minimal_decode_and_placement() {
+            let img = crate::sixel::decode(b"q#1;2;100;0;0~").expect("decodes");
+            assert_eq!((img.width, img.height), (1, 6));
+            assert_eq!(img.rgba.len(), 24);
+            for px in img.rgba.as_chunks::<4>().0 {
+                assert_eq!(px, &[255u8, 0, 0, 255]);
+            }
+
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(6, 20, 0);
+            parser.process(b"\x1b[2;3H"); // row 1, col 2
+            assert!(store.feed(SIXEL_MIN, &mut parser).is_empty());
+            assert!(!parser.screen().contents().contains('~'));
+
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!((gs[0].width, gs[0].height), (1, 6));
+            assert_eq!(gs[0].image.as_slice(), img.rgba.as_slice());
+            assert_eq!(gs[0].cells, (2, 1, 1, 1));
+
+            // Overwriting a cell in the placement drops the marker-attached image.
+            store.feed(b"\x1b[2;3Hx", &mut parser);
+            assert!(store
+                .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+                .is_empty());
+        }
+
+        #[test]
+        fn sixel_colors_transparency_repeats_and_bands() {
+            // Two registers selected with `#n`; `!3~` repeats horizontally.
+            let two = crate::sixel::decode(b"q#1;2;100;0;0~#2;2;0;100;0~").unwrap();
+            assert_eq!((two.width, two.height), (2, 6));
+            for y in 0..6 {
+                let row = &two.rgba[y * 8..y * 8 + 8];
+                assert_eq!(&row[0..4], &[255, 0, 0, 255]);
+                assert_eq!(&row[4..8], &[0, 255, 0, 255]);
+            }
+            let rep = crate::sixel::decode(b"q#1;2;100;0;0!3~").unwrap();
+            assert_eq!((rep.width, rep.height), (3, 6));
+            assert_eq!(rep.rgba.len(), 3 * 6 * 4);
+            assert!(rep
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p == &[255u8, 0, 0, 255]));
+
+            // `!0~` behaves like a single `~`.
+            let zero_rep = crate::sixel::decode(b"q#1;2;100;0;0!0~").unwrap();
+            assert_eq!((zero_rep.width, zero_rep.height), (1, 6));
+            assert_eq!(zero_rep.rgba.as_slice(), &rep.rgba[..24]);
+
+            // `$` returns to x=0 within the same band (overwrites pixel 0).
+            let cr = crate::sixel::decode(b"1;1q#1;2;100;0;0~$#2;2;0;100;0@").unwrap();
+            assert_eq!((cr.width, cr.height), (1, 6));
+            assert_eq!(&cr.rgba[0..4], &[0, 255, 0, 255]);
+            for y in 1..6 {
+                assert_eq!(&cr.rgba[y * 4..y * 4 + 4], &[255, 0, 0, 255]);
+            }
+
+            // `-` moves to the next 6-pixel band, resetting x to 0.
+            let next = crate::sixel::decode(b"q#1;2;100;0;0~-#2;2;0;100;0~").unwrap();
+            assert_eq!((next.width, next.height), (1, 12));
+            for y in 0..6 {
+                assert_eq!(&next.rgba[y * 4..y * 4 + 4], &[255, 0, 0, 255]);
+            }
+            for y in 6..12 {
+                assert_eq!(&next.rgba[y * 4..y * 4 + 4], &[0, 255, 0, 255]);
+            }
+
+            // P2=1 transparent leaves unset pixels alpha 0; P2=0 fills them.
+            let trans = crate::sixel::decode(b"1;1q#1;2;100;0;0@").unwrap();
+            assert_eq!((trans.width, trans.height), (1, 6));
+            assert_eq!(&trans.rgba[0..4], &[255, 0, 0, 255]);
+            for y in 1..6 {
+                assert_eq!(&trans.rgba[y * 4..y * 4 + 4], &[0, 0, 0, 0]);
+            }
+            let opaque = crate::sixel::decode(b"1;0q#1;2;100;0;0@").unwrap();
+            assert_eq!(&opaque.rgba[0..4], &[255, 0, 0, 255]);
+            for y in 1..6 {
+                assert_eq!(&opaque.rgba[y * 4..y * 4 + 4], &[0, 0, 0, 255]);
+            }
+
+            // `?` (zero bits) paints nothing when transparent, background when opaque.
+            let q_trans = crate::sixel::decode(b"1;1q?").unwrap();
+            assert_eq!((q_trans.width, q_trans.height), (1, 6));
+            assert!(q_trans
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p == &[0u8, 0, 0, 0]));
+            let q_opaque = crate::sixel::decode(b"q?").unwrap();
+            assert!(q_opaque
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p == &[0u8, 0, 0, 255]));
+
+            // RGB percentages clamp at 100; HLS is consumed without panicking.
+            let clamped = crate::sixel::decode(b"q#1;2;200;50;0~").unwrap();
+            assert_eq!(&clamped.rgba[0..4], &[255, 127, 0, 255]);
+            let hls = crate::sixel::decode(b"q#1;1;120;50;50~").expect("HLS handled");
+            assert_eq!((hls.width, hls.height), (1, 6));
+        }
+
+        #[test]
+        fn sixel_raster_and_hostile_inputs_are_bounded() {
+            use crate::sixel::decode;
+            // Valid raster attributes size the canvas; unpainted cells use the background.
+            let valid = decode(b"q\"1;1;10;12#1;2;100;0;0~").expect("valid raster");
+            assert_eq!((valid.width, valid.height), (10, 12));
+            assert_eq!(&valid.rgba[0..4], &[255, 0, 0, 255]);
+            assert_eq!(&valid.rgba[4..8], &[0, 0, 0, 255]);
+
+            // Oversized raster dimensions/area are rejected before painting.
+            for body in [
+                &b"q\"1;1;8193;1#1;2;100;0;0~"[..],
+                b"q\"1;1;1;8193~",
+                b"q\"1;1;5000;5000~",
+                b"q\"1;1;8192;8192~",
+            ] {
+                assert!(
+                    decode(body).is_none(),
+                    "raster must be rejected: {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+
+            // Hostile repeats and heights are rejected without huge allocations.
+            assert!(decode(b"q#1;2;100;0;0!8193~").is_none());
+            assert!(decode(b"q#1;2;100;0;0!999999999999999999999~").is_none());
+            let mut tall = b"q#1;2;100;0;0~".to_vec();
+            tall.resize(tall.len() + 1366, b'-'); // > MAX_DIM lines
+            assert!(decode(&tall).is_none());
+
+            // Truncated commands and zero-size canvases are rejected.
+            for body in [
+                &b"q"[..],
+                b"q#1;2;100;0;0",
+                b"q!3",
+                b"q!3 ",
+                b"q\"1;1;10",
+                b"q$",
+            ] {
+                assert!(
+                    decode(body).is_none(),
+                    "must reject: {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+        }
+
+        #[test]
+        fn sixel_split_reads_and_non_sixel_dcs() {
+            let seq = SIXEL_MIN;
+            for split in 1..seq.len() {
+                let mut store = KittyStore::new();
+                store.set_cell_px(8, 16);
+                let mut parser = vt100::Parser::new(6, 20, 0);
+                store.feed(&seq[..split], &mut parser);
+                assert_eq!(store.len(), 0, "split {split}: incomplete");
+                store.feed(&seq[split..], &mut parser);
+                assert_eq!(store.len(), 1, "split {split}");
+                let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16));
+                assert_eq!(gs.len(), 1, "split {split}");
+                assert_eq!(
+                    gs[0].image.as_slice(),
+                    &[255u8, 0, 0, 255].repeat(6)
+                );
+            }
+
+            // A non-sixel DCS (`DECRQSS`, starting `$q`) is not intercepted/stored.
+            let mut store = KittyStore::new();
+            let mut parser = vt100::Parser::new(4, 20, 0);
+            let dcs = b"\x1bP$q\"q\x1b\\";
+            assert!(store.feed(dcs, &mut parser).is_empty());
+            assert_eq!(store.len(), 0);
+            assert!(store
+                .graphics(parser.screen(), 0, (0, 0, 20, 4), (8, 16))
+                .is_empty());
+        }
+
+        #[test]
+        fn oversized_unterminated_sixel_dcs_is_discarded_then_recovers() {
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(6, 20, 0);
+            // One byte over the 8 MiB control-string cap, unterminated.
+            let mut big = b"\x1bPq".to_vec();
+            big.resize(8 * 1024 * 1024 + 16, b'~');
+            assert!(store.feed(&big, &mut parser).is_empty());
+            assert_eq!(store.len(), 0);
+            // Bytes before the next ST are dropped, then normal parsing resumes.
+            let rest = b"junk\x1b\\\x1bPq#1;2;100;0;0~\x1b\\";
+            assert!(store.feed(rest, &mut parser).is_empty());
+            assert_eq!(store.len(), 1);
+            assert!(!parser.screen().contents().contains("junk"));
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16));
+            assert_eq!(gs.len(), 1);
+        }
+
+        #[test]
+        fn sixel_placement_cursor_alt_screen_and_clear() {
+            // Anchored at cursor; default cursor policy lands below at col 0.
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(6, 20, 0);
+            parser.process(b"\x1b[3;4H"); // row 2, col 3
+            store.feed(SIXEL_MIN, &mut parser);
+            assert_eq!(parser.screen().cursor_position(), (3, 0));
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!(gs[0].cells, (3, 2, 1, 1));
+
+            // clear_placements drops direct placements.
+            store.clear_placements();
+            assert!(store
+                .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+                .is_empty());
+
+            // Leaving the alternate screen drops its placement.
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(6, 20, 0);
+            store.feed(b"\x1b[?1049h", &mut parser);
+            store.feed(SIXEL_MIN, &mut parser);
+            assert_eq!(
+                store
+                    .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+                    .len(),
+                1
+            );
+            store.feed(b"\x1b[?1049l", &mut parser);
+            assert!(store
+                .graphics(parser.screen(), 0, (0, 0, 20, 6), (8, 16))
+                .is_empty());
+
+            // Bottom-right corner clamps without scrolling or moving text.
+            let mut store = KittyStore::new();
+            store.set_cell_px(8, 16);
+            let mut parser = vt100::Parser::new(4, 4, 0);
+            parser.process(b"AAAA\r\nBBBB\r\nCCCC\r\nDDDD");
+            parser.process(b"\x1b[4;4H");
+            store.feed(SIXEL_MIN, &mut parser);
+            assert_eq!(parser.screen().size(), (4, 4));
+            assert_eq!(parser.screen().cursor_position(), (3, 0));
+            assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "A");
+            let gs = store.graphics(parser.screen(), 0, (0, 0, 4, 4), (8, 16));
+            assert_eq!(gs.len(), 1);
+            assert_eq!(gs[0].cells, (3, 3, 1, 1));
+        }
 }
 
 mod wezterm_image_tests {
@@ -8408,6 +8668,20 @@ mod pty_query_tests {
             assert!(!r.is_empty());
             // The mode toggle alone is state, not a counted one-shot query.
             assert!(count_reports(b"\x1b[?2031l", 0).is_empty());
+        }
+
+        #[test]
+        fn da1_reply_advertises_sixel() {
+            // `CSI 0 c` and bare `CSI c` are both counted as DA1 queries.
+            assert_eq!(count_reports(b"\x1b[0c", 0).da1, 1);
+            assert_eq!(count_reports(b"\x1b[c", 0).da1, 1);
+            // The reply emitted by `Pane::answer_queries` advertises sixel
+            // attribute 4 alongside VT220 colour (`62;22`).
+            let pty_src = include_str!("../../termrs/src/term/pty.rs");
+            assert!(
+                pty_src.contains(r#"const DA1_REPLY: &[u8] = b"\x1b[?62;22;4c";"#),
+                "DA1 reply must advertise sixel attribute 4"
+            );
         }
 
         #[test]
