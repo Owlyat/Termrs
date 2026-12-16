@@ -80,7 +80,10 @@ struct Placement {
     image_id: u32,
     col: u16,
     row: u16,
-    /// `0` means "derive from the image pixel size and the cell size".
+    /// Cell span. `0` means "derive from the image pixel size and the cell
+    /// size" (kitty placements with no explicit `c`/`r`); iTerm2 placements
+    /// store their resolved span here so drawing uses the same cells that were
+    /// stamped when the image arrived.
     cols: u16,
     rows: u16,
     /// Drawn on the alternate screen (full-screen app) rather than the main
@@ -358,9 +361,12 @@ impl KittyStore {
 
     /// Handle one iTerm2 inline-image sequence (`1337;File=<args>:<base64>`).
     /// Only `inline=1` images are drawn; the placement is anchored at the
-    /// cursor. `width`/`height` given as bare numbers are cell counts; the
-    /// `NNNpx` form (`ratatui-image`) is ignored and the size derived from the
-    /// image, which was already sized to fit its area.
+    /// cursor. `width`/`height` accept bare cell counts, `NNNpx` pixels,
+    /// `NNN%` of the current screen size, or `auto` (the image's inherent
+    /// size). When only one side is explicit the other follows the image's
+    /// aspect ratio. `doNotMoveCursor=1` leaves the cursor on the first cell;
+    /// otherwise the cursor moves to column 0 of the line after the image
+    /// (clamped to the last row, never scrolling or wrapping the grid).
     fn handle_osc(&mut self, body: &[u8], cursor: (u16, u16), parser: &mut vt100::Parser) {
         let Ok(text) = std::str::from_utf8(body) else {
             return;
@@ -372,16 +378,18 @@ impl KittyStore {
             return;
         };
         let mut inline = false;
-        let mut cols = 0u16;
-        let mut rows = 0u16;
+        let mut no_move = false;
+        let mut width_spec = DimSpec::Auto;
+        let mut height_spec = DimSpec::Auto;
         for kv in args.split(';') {
             let Some((k, v)) = kv.split_once('=') else {
                 continue;
             };
             match k {
                 "inline" => inline = v.trim() == "1",
-                "width" => cols = parse_cell_dim(v).unwrap_or(0),
-                "height" => rows = parse_cell_dim(v).unwrap_or(0),
+                "width" => width_spec = parse_dim(v),
+                "height" => height_spec = parse_dim(v),
+                "doNotMoveCursor" => no_move = v.trim() == "1",
                 _ => {}
             }
         }
@@ -401,6 +409,18 @@ impl KittyStore {
         let id = self.fresh_direct_id();
         self.store_direct(id, width, height, rgba.into_raw());
         let (row, col) = cursor;
+        let (screen_rows, screen_cols) = parser.screen().size();
+        if screen_rows == 0 || screen_cols == 0 {
+            return;
+        }
+        let (cols, rows) = resolve_iterm_cells(
+            width_spec,
+            height_spec,
+            width,
+            height,
+            self.cell_px(),
+            (screen_rows, screen_cols),
+        );
         // One image per cell position: a redraw replaces the previous one.
         self.placements.retain(|p| !(p.col == col && p.row == row));
         let marker = marker_color(id);
@@ -417,7 +437,21 @@ impl KittyStore {
         // removes the image. Stamp the covered cells with a unique foreground
         // colour (invisible on spaces) so `graphics` can tell when that happens:
         // any later write or erase replaces the marker and drops the image.
-        self.stamp(parser, col, row, cols, rows, width, height, marker);
+        Self::stamp(parser, col, row, cols, rows, marker);
+        if !no_move {
+            // iTerm2 lands the cursor below the image. Use absolute cursor
+            // positioning instead of newlines so the stamp/image area never
+            // wraps or scrolls the grid; clamp when the image reaches the
+            // last row instead of scrolling the screen.
+            let placed_rows = rows
+                .min(screen_rows.saturating_sub(row))
+                .max(1);
+            let target_row = row
+                .saturating_add(placed_rows)
+                .min(screen_rows.saturating_sub(1));
+            let seq = format!("\x1b[{};1H", target_row.saturating_add(1));
+            parser.process(seq.as_bytes());
+        }
         if self.placements.len() > MAX_IMAGES {
             self.placements.remove(0);
         }
@@ -426,43 +460,67 @@ impl KittyStore {
 
     /// Paint the image's cell rectangle with marker-coloured spaces, restoring
     /// the cursor and SGR state afterwards so the hosted program never notices.
-    #[allow(clippy::too_many_arguments)]
+    /// The rectangle is clamped to the screen; each row is addressed
+    /// absolutely (no newlines) so writing the right/bottom edge cannot scroll.
     fn stamp(
-        &self,
         parser: &mut vt100::Parser,
         col: u16,
         row: u16,
         cols: u16,
         rows: u16,
-        width: u32,
-        height: u32,
         marker: [u8; 3],
     ) {
         let (screen_rows, screen_cols) = parser.screen().size();
         if col >= screen_cols || row >= screen_rows {
             return;
         }
-        let (cols, rows) = placement_cells(cols, rows, width, height, self.cell_px());
-        let cols = cols.min(screen_cols - col).max(1);
-        let rows = rows.min(screen_rows - row).max(1);
-        let spaces = " ".repeat(cols as usize);
-        let mut seq = Vec::with_capacity(64 + rows as usize * (spaces.len() + 24));
-        // ESC 7 / ESC 8 save and restore the cursor *and* SGR state.
-        seq.extend_from_slice(b"\x1b7");
+        let cols = cols.min(screen_cols.saturating_sub(col)).max(1);
+        let rows = rows.min(screen_rows.saturating_sub(row)).max(1);
+        let end_col = col.saturating_add(cols);
+        let mut seq = Vec::new();
+        // ESC 7 / ESC 8 save and restore the cursor *and* SGR state. Reset
+        // inherited attributes first (reverse video, underline, ...) so the
+        // marker reliably lands in the foreground colour.
+        seq.extend_from_slice(b"\x1b7\x1b[0m");
         seq.extend_from_slice(
             format!("\x1b[38;2;{};{};{}m", marker[0], marker[1], marker[2]).as_bytes(),
         );
         for y in 0..rows {
-            // Keep each row's background so dropping the image reveals the
-            // program's own colours rather than the marker stamp.
-            let bg = parser
-                .screen()
-                .cell(row + y, col)
-                .map(|c| c.bgcolor())
-                .unwrap_or(vt100::Color::Default);
-            push_bg(&mut seq, bg);
-            seq.extend_from_slice(format!("\x1b[{};{}H", row + y + 1, col + 1).as_bytes());
-            seq.extend_from_slice(spaces.as_bytes());
+            let screen_row = row.saturating_add(y);
+            let mut x = col;
+            while x < end_col {
+                // Keep each cell's background (coalescing equal runs) so
+                // dropping the image reveals the program's own colours rather
+                // than the marker stamp.
+                let bg = parser
+                    .screen()
+                    .cell(screen_row, x)
+                    .map(|c| c.bgcolor())
+                    .unwrap_or(vt100::Color::Default);
+                let run_start = x;
+                while x < end_col
+                    && parser
+                        .screen()
+                        .cell(screen_row, x)
+                        .map(|c| c.bgcolor())
+                        .unwrap_or(vt100::Color::Default)
+                        == bg
+                {
+                    x = x.saturating_add(1);
+                }
+                let run_len = usize::from(x.saturating_sub(run_start));
+                let spaces = " ".repeat(run_len);
+                seq.extend_from_slice(
+                    format!(
+                        "\x1b[{};{}H",
+                        screen_row.saturating_add(1),
+                        run_start.saturating_add(1)
+                    )
+                    .as_bytes(),
+                );
+                push_bg(&mut seq, bg);
+                seq.extend_from_slice(spaces.as_bytes());
+            }
         }
         seq.extend_from_slice(b"\x1b8");
         parser.process(&seq);
@@ -900,14 +958,116 @@ fn classify_osc(rest: &[u8]) -> Option<bool> {
     }
 }
 
-/// A bare integer counts as a cell dimension; `NNNpx`/`NNN%`/`auto` do not.
-fn parse_cell_dim(v: &str) -> Option<u16> {
+/// An iTerm2 width/height argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DimSpec {
+    /// `auto` (or an absent/unsupported value): use the image's own size.
+    Auto,
+    /// Bare `N`: character cells.
+    Cells(u32),
+    /// `Npx`: pixels.
+    Px(u32),
+    /// `N%`: percent of the session's width/height.
+    Percent(u32),
+}
+
+/// Parse an iTerm2 `width`/`height` value. Unsupported values fall back to
+/// `auto` rather than rejecting the whole image.
+fn parse_dim(v: &str) -> DimSpec {
     let v = v.trim();
-    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
-        v.parse().ok()
+    if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+        return DimSpec::Auto;
+    }
+    let lower = v.to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix("px") {
+        return match parse_digits_u32(num) {
+            Some(px) => DimSpec::Px(px),
+            None => DimSpec::Auto,
+        };
+    }
+    if let Some(num) = lower.strip_suffix('%') {
+        return match parse_digits_u32(num) {
+            Some(percent) => DimSpec::Percent(percent),
+            None => DimSpec::Auto,
+        };
+    }
+    match parse_digits_u32(&lower) {
+        Some(cells) => DimSpec::Cells(cells),
+        None => DimSpec::Auto,
+    }
+}
+
+/// Non-empty all-ASCII-digit non-negative integer.
+fn parse_digits_u32(s: &str) -> Option<u32> {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().ok()
     } else {
         None
     }
+}
+
+/// Resolve one explicit dimension to pixels. `screen_cells` is the current
+/// screen width (for `width`) or height (for `height`) in cells; `N%` is a
+/// percentage of that session dimension, converted with the current cell
+/// pixel size (falling back to the default cell size when unknown).
+fn dim_to_px(spec: DimSpec, cell_px: u32, screen_cells: u16) -> Option<u128> {
+    let cell = u128::from(cell_px.max(1));
+    match spec {
+        DimSpec::Auto => None,
+        DimSpec::Cells(0) | DimSpec::Px(0) | DimSpec::Percent(0) => None,
+        DimSpec::Cells(n) => Some(u128::from(n).saturating_mul(cell)),
+        DimSpec::Px(px) => Some(u128::from(px)),
+        DimSpec::Percent(percent) => {
+            let total = u128::from(percent)
+                .saturating_mul(u128::from(screen_cells))
+                .saturating_mul(cell);
+            Some(total.div_ceil(100))
+        }
+    }
+}
+
+/// Ceiling division that is total (never divides by zero).
+fn div_ceil_u128(a: u128, b: u128) -> u128 {
+    a.div_ceil(b.max(1))
+}
+
+/// Clamp a resolved cell count to `u16`.
+fn clamp_u16(n: u128) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
+/// Resolve iTerm2 `width`/`height` specs to a placement's cell rectangle.
+/// Both sides explicit fill the requested cells; when only one side is
+/// explicit the other is derived from the image's aspect ratio using the
+/// current cell pixel size; both `auto` derive from the image's pixel size.
+fn resolve_iterm_cells(
+    width_spec: DimSpec,
+    height_spec: DimSpec,
+    img_w: u32,
+    img_h: u32,
+    cell_px: (u32, u32),
+    screen: (u16, u16),
+) -> (u16, u16) {
+    let (screen_rows, screen_cols) = screen;
+    let cell_w = u128::from(cell_px.0.max(1));
+    let cell_h = u128::from(cell_px.1.max(1));
+    let iw = u128::from(img_w.max(1));
+    let ih = u128::from(img_h.max(1));
+    let width_px = dim_to_px(width_spec, cell_px.0, screen_cols);
+    let height_px = dim_to_px(height_spec, cell_px.1, screen_rows);
+    let (cols, rows) = match (width_px, height_px) {
+        (Some(w), Some(h)) => (div_ceil_u128(w, cell_w), div_ceil_u128(h, cell_h)),
+        (Some(w), None) => (
+            div_ceil_u128(w, cell_w),
+            div_ceil_u128(w.saturating_mul(ih), iw.saturating_mul(cell_h)),
+        ),
+        (None, Some(h)) => (
+            div_ceil_u128(h.saturating_mul(iw), ih.saturating_mul(cell_w)),
+            div_ceil_u128(h, cell_h),
+        ),
+        (None, None) => (div_ceil_u128(iw, cell_w), div_ceil_u128(ih, cell_h)),
+    };
+    (clamp_u16(cols), clamp_u16(rows))
 }
 
 /// Locate the end of an APC string, returning `(payload_len, terminator_len)`.
