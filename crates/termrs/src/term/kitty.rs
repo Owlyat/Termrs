@@ -78,11 +78,18 @@ pub(crate) struct Image {
 /// A direct (`a=p`/`a=T`) placement at an absolute grid cell.
 struct Placement {
     image_id: u32,
+    /// Kitty placement id (`p`); `0` is the default placement. Placements of
+    /// one image are identified by `(image_id, placement_id)`.
+    placement_id: u32,
     col: u16,
     row: u16,
     /// `0` means "derive from the image pixel size and the cell size".
     cols: u16,
     rows: u16,
+    /// Source crop `(x, y, w, h)` in image pixels (`0` w/h means full).
+    crop: [u32; 4],
+    /// Kitty z-index (higher draws on top).
+    z: i32,
     /// Drawn on the alternate screen (full-screen app) rather than the main
     /// one, so it is only shown while that screen is active.
     alt: bool,
@@ -128,9 +135,87 @@ pub(crate) struct Control {
     cols: Option<u16>,
     rows: Option<u16>,
     pub(crate) more: bool,
+    more_set: bool,
     pub(crate) virtual_placement: bool,
+    virtual_placement_set: bool,
     compression: bool,
+    compression_set: bool,
     delete: Option<char>,
+    crop_x: Option<u32>,
+    crop_y: Option<u32>,
+    crop_w: Option<u32>,
+    crop_h: Option<u32>,
+    placement_id: Option<u32>,
+    z_index: Option<i32>,
+    cursor_policy: Option<char>,
+    quiet: Option<u8>,
+}
+
+impl Control {
+    /// Merge fields carried by a continuation chunk into this control without
+    /// clearing fields that were only present on the first chunk.
+    fn merge_from(&mut self, other: &Control) {
+        if self.action.is_none() {
+            self.action = other.action;
+        }
+        if self.format.is_none() {
+            self.format = other.format;
+        }
+        if self.width.is_none() {
+            self.width = other.width;
+        }
+        if self.height.is_none() {
+            self.height = other.height;
+        }
+        if self.id.is_none() {
+            self.id = other.id;
+        }
+        if self.cols.is_none() {
+            self.cols = other.cols;
+        }
+        if self.rows.is_none() {
+            self.rows = other.rows;
+        }
+        if self.delete.is_none() {
+            self.delete = other.delete;
+        }
+        if self.crop_x.is_none() {
+            self.crop_x = other.crop_x;
+        }
+        if self.crop_y.is_none() {
+            self.crop_y = other.crop_y;
+        }
+        if self.crop_w.is_none() {
+            self.crop_w = other.crop_w;
+        }
+        if self.crop_h.is_none() {
+            self.crop_h = other.crop_h;
+        }
+        if self.placement_id.is_none() {
+            self.placement_id = other.placement_id;
+        }
+        if self.z_index.is_none() {
+            self.z_index = other.z_index;
+        }
+        if self.cursor_policy.is_none() {
+            self.cursor_policy = other.cursor_policy;
+        }
+        if self.quiet.is_none() {
+            self.quiet = other.quiet;
+        }
+        if !self.virtual_placement_set && other.virtual_placement_set {
+            self.virtual_placement = other.virtual_placement;
+            self.virtual_placement_set = true;
+        }
+        if !self.compression_set && other.compression_set {
+            self.compression = other.compression;
+            self.compression_set = true;
+        }
+        if other.more_set {
+            self.more = other.more;
+            self.more_set = true;
+        }
+    }
 }
 
 /// A transmission whose payload is still arriving (`m=1` chunks).
@@ -166,6 +251,8 @@ pub struct KittyStore {
     /// Last fully visible placeholder rectangle per image, so an occluded
     /// frame still maps its visible runs to the right part of the image.
     full_cells: RefCell<FullCellMap>,
+    /// Source crop of each image's virtual placement, applied to placeholder UV.
+    virtual_crop: HashMap<u32, [u32; 4]>,
 }
 
 impl KittyStore {
@@ -208,7 +295,9 @@ impl KittyStore {
                             let body = &data[i + 2..i + 2 + end];
                             let cursor = parser.screen().cursor_position();
                             match kind {
-                                Start::Apc => self.handle_apc(body, cursor, &mut replies),
+                                Start::Apc => {
+                                    self.handle_apc(body, cursor, parser, &mut replies)
+                                }
                                 _ => self.handle_osc(body, cursor, parser),
                             }
                             i += 2 + end + term;
@@ -258,7 +347,13 @@ impl KittyStore {
 
     /// Dispatch one complete APC body (bytes between `ESC _` and the
     /// terminator). Only graphics commands (`G…`) are handled.
-    fn handle_apc(&mut self, body: &[u8], cursor: (u16, u16), replies: &mut Vec<u8>) {
+    fn handle_apc(
+        &mut self,
+        body: &[u8],
+        cursor: (u16, u16),
+        parser: &mut vt100::Parser,
+        replies: &mut Vec<u8>,
+    ) {
         log::debug!(
             "kitty: apc {} bytes head={:?}",
             body.len(),
@@ -277,12 +372,16 @@ impl KittyStore {
         let control = parse_control(control_str);
         match control.action {
             Some('q') => self.answer_query(&control, replies),
-            Some('t') | Some('T') | Some('f') => self.transmit(&control, payload, cursor),
-            Some('p') => self.put(&control, cursor),
-            Some('d') => self.delete(&control),
+            Some('t') | Some('T') | Some('f') => {
+                self.transmit(&control, payload, cursor, parser)
+            }
+            Some('p') => self.put(&control, cursor, parser),
+            Some('d') => self.delete(&control, cursor, parser.screen()),
             // A continuation chunk (`m=…` only) carries no action; it belongs
             // to the in-flight transmission, if there is one.
-            None if self.pending.is_some() => self.transmit(&control, payload, cursor),
+            None if self.pending.is_some() => {
+                self.transmit(&control, payload, cursor, parser)
+            }
             _ => {}
         }
     }
@@ -292,7 +391,14 @@ impl KittyStore {
     /// claim to).
     fn answer_query(&self, control: &Control, replies: &mut Vec<u8>) {
         let id = control.id.unwrap_or(31);
-        let body = if control.compression || id == 32 {
+        let fail = control.compression || id == 32;
+        // Kitty quiet modes: q=1 suppresses OK replies (errors still reported),
+        // q=2 suppresses every reply.
+        let quiet = control.quiet.unwrap_or(0);
+        if quiet >= 2 || (quiet == 1 && !fail) {
+            return;
+        }
+        let body = if fail {
             format!("\x1b_Gi={id};EINVAL\x1b\\")
         } else {
             format!("\x1b_Gi={id};OK\x1b\\")
@@ -301,16 +407,20 @@ impl KittyStore {
     }
 
     /// Reassemble a (possibly chunked) image transmission and store it.
-    fn transmit(&mut self, control: &Control, payload: &str, cursor: (u16, u16)) {
+    fn transmit(
+        &mut self,
+        control: &Control,
+        payload: &str,
+        cursor: (u16, u16),
+        parser: &mut vt100::Parser,
+    ) {
         if control.more {
             let p = self.pending.get_or_insert_with(|| PendingTx {
-                control: control.clone(),
+                control: Control::default(),
                 data: String::new(),
             });
-            // Only the first chunk carries id/format/dimensions.
-            if control.id.is_some() {
-                p.control = control.clone();
-            }
+            p.control.merge_from(control);
+            p.control.more = true;
             if p.data.len().saturating_add(payload.len()) > MAX_PENDING {
                 log::warn!("kitty: chunked transmission exceeds {MAX_PENDING} bytes, dropped");
                 self.pending = None;
@@ -321,39 +431,176 @@ impl KittyStore {
         }
         let (ctrl, data) = match self.pending.take() {
             Some(mut p) => {
+                if p.data.len().saturating_add(payload.len()) > MAX_PENDING {
+                    log::warn!("kitty: chunked transmission exceeds {MAX_PENDING} bytes, dropped");
+                    return;
+                }
+                p.control.merge_from(control);
+                p.control.more = false;
                 p.data.push_str(payload);
                 (p.control, p.data)
             }
             None => (control.clone(), payload.to_string()),
         };
-        if self.store(&ctrl, &data) && ctrl.action == Some('T') && !ctrl.virtual_placement {
-            self.add_placement(&ctrl, cursor);
+        if self.store(&ctrl, &data) {
+            if ctrl.action == Some('T') && ctrl.virtual_placement {
+                self.virtual_crop.insert(
+                    ctrl.id.unwrap_or(0),
+                    crop_tuple(&ctrl),
+                );
+            } else if ctrl.action == Some('T')
+                && !ctrl.virtual_placement
+                && let Some((_, rows)) = self.add_placement(&ctrl, cursor)
+            {
+                self.apply_cursor_policy(&ctrl, cursor, rows, parser);
+            }
         }
+    }
+
+    /// Move the cursor below a direct placement unless `C=1` asks to keep it.
+    fn apply_cursor_policy(
+        &self,
+        control: &Control,
+        cursor: (u16, u16),
+        rows: u16,
+        parser: &mut vt100::Parser,
+    ) {
+        if control.cursor_policy == Some('1') {
+            return;
+        }
+        let (screen_rows, screen_cols) = parser.screen().size();
+        if screen_rows == 0 || screen_cols == 0 {
+            return;
+        }
+        let (row, col) = cursor;
+        let target_row = row
+            .saturating_add(rows)
+            .min(screen_rows.saturating_sub(1));
+        let target_col = col.min(screen_cols.saturating_sub(1));
+        let seq = format!(
+            "\x1b[{};{}H",
+            target_row.saturating_add(1),
+            target_col.saturating_add(1)
+        );
+        parser.process(seq.as_bytes());
     }
 
     /// Place an already-transmitted image (`a=p`) at the cursor.
-    fn put(&mut self, control: &Control, cursor: (u16, u16)) {
-        if control.id.is_some() {
-            self.add_placement(control, cursor);
+    fn put(&mut self, control: &Control, cursor: (u16, u16), parser: &mut vt100::Parser) {
+        if let Some((_, rows)) = self.add_placement(control, cursor) {
+            self.apply_cursor_policy(control, cursor, rows, parser);
         }
     }
 
-    /// Delete images (`a=d`): `d=a` clears all, otherwise drop the named id.
-    fn delete(&mut self, control: &Control) {
+    /// Delete images (`a=d`), honouring the common kitty delete selectors.
+    fn delete(&mut self, control: &Control, cursor: (u16, u16), screen: &vt100::Screen) {
         match control.delete {
             Some('a') | Some('A') => {
                 self.images.clear();
                 self.color.clear();
                 self.order.clear();
                 self.placements.clear();
+                self.full_cells.borrow_mut().clear();
+                self.virtual_crop.clear();
+            }
+            Some('p') | Some('P') => {
+                // Placement-id delete: optionally restricted to one image id.
+                if let Some(pid) = control.placement_id {
+                    match control.id {
+                        Some(id) => self
+                            .placements
+                            .retain(|p| !(p.image_id == id && p.placement_id == pid)),
+                        None => self.placements.retain(|p| p.placement_id != pid),
+                    }
+                }
+            }
+            Some('c') => {
+                // Delete every placement covering the cursor cell, plus a
+                // placeholder image drawn at that cell.
+                let (row, col) = cursor;
+                let images = &self.images;
+                let cell_px = self.cell_px();
+                self.placements.retain(|p| {
+                    let Some((pc, pr, cols, rows)) = Self::placement_rect(p, images, cell_px)
+                    else {
+                        return false;
+                    };
+                    !(row >= pr
+                        && row < pr.saturating_add(rows)
+                        && col >= pc
+                        && col < pc.saturating_add(cols))
+                });
+                let mut ids = Vec::new();
+                if let Some(id) = self.placeholder_id_at(screen, row, col) {
+                    ids.push(id);
+                }
+                self.remove_ids(&ids);
+            }
+            Some('x') => {
+                // Delete every placement covering the cursor column, plus
+                // placeholder images drawn in that column.
+                let (_, col) = cursor;
+                let images = &self.images;
+                let cell_px = self.cell_px();
+                self.placements.retain(|p| {
+                    let Some((pc, _, cols, _)) = Self::placement_rect(p, images, cell_px)
+                    else {
+                        return false;
+                    };
+                    !(col >= pc && col < pc.saturating_add(cols))
+                });
+                let (rows, _) = screen.size();
+                let mut ids = Vec::new();
+                for row in 0..rows {
+                    if let Some(id) = self.placeholder_id_at(screen, row, col)
+                        && !ids.contains(&id)
+                    {
+                        ids.push(id);
+                    }
+                }
+                self.remove_ids(&ids);
             }
             _ => {
+                // d=i / d=I (and the historical default): remove the image id
+                // together with all of its placements.
                 if let Some(id) = control.id {
                     self.remove_image(id);
                     self.placements.retain(|p| p.image_id != id);
                 }
             }
         }
+    }
+
+    /// Resolve a placeholder cell's foreground colour to its image id.
+    fn placeholder_id_at(&self, screen: &vt100::Screen, row: u16, col: u16) -> Option<u32> {
+        let cell = screen.cell(row, col)?;
+        if !cell.contents().starts_with(PLACEHOLDER) {
+            return None;
+        }
+        let vt100::Color::Rgb(r, g, b) = cell.fgcolor() else {
+            return None;
+        };
+        let key = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+        self.color.get(&key).copied()
+    }
+
+    /// Forget a list of image ids together with their placements.
+    fn remove_ids(&mut self, ids: &[u32]) {
+        for &id in ids {
+            self.remove_image(id);
+            self.placements.retain(|p| p.image_id != id);
+        }
+    }
+
+    /// Cell rectangle `(col, row, cols, rows)` of a placement.
+    fn placement_rect(
+        p: &Placement,
+        images: &HashMap<u32, Image>,
+        cell_px: (u32, u32),
+    ) -> Option<(u16, u16, u16, u16)> {
+        let img = images.get(&p.image_id)?;
+        let (cols, rows) = placement_cells(p.cols, p.rows, img.width, img.height, cell_px);
+        Some((p.col, p.row, cols, rows))
     }
 
     /// Handle one iTerm2 inline-image sequence (`1337;File=<args>:<base64>`).
@@ -406,10 +653,13 @@ impl KittyStore {
         let marker = marker_color(id);
         self.placements.push(Placement {
             image_id: id,
+            placement_id: 0,
             col,
             row,
             cols,
             rows,
+            crop: [0, 0, 0, 0],
+            z: 0,
             alt: self.alt_screen,
             marker: Some(marker),
         });
@@ -557,22 +807,38 @@ impl KittyStore {
         self.color.remove(&low24(id));
         self.order.retain(|&x| x != id);
         self.full_cells.borrow_mut().retain(|(image, _), _| *image != id);
+        self.virtual_crop.remove(&id);
     }
 
-    /// Record a direct placement at `cursor`.
-    fn add_placement(&mut self, control: &Control, cursor: (u16, u16)) {
-        let Some(id) = control.id else { return };
-        if !self.images.contains_key(&id) {
-            return;
-        }
+    /// Record a direct placement at `cursor`, returning its cell size so the
+    /// cursor policy can advance past it.
+    fn add_placement(&mut self, control: &Control, cursor: (u16, u16)) -> Option<(u16, u16)> {
+        let id = control.id?;
+        let img = self.images.get(&id)?;
+        let (cols, rows) = placement_cells(
+            control.cols.unwrap_or(0),
+            control.rows.unwrap_or(0),
+            img.width,
+            img.height,
+            self.cell_px(),
+        );
+        let placement_id = control.placement_id.unwrap_or(0);
         let (row, col) = cursor;
-        self.placements.retain(|p| p.image_id != id);
+        let crop = crop_tuple(control);
+        let z = control.z_index.unwrap_or(0);
+        // Same (image, placement id) replaces its previous placement; distinct
+        // placement ids let one image appear in several places at once.
+        self.placements
+            .retain(|p| !(p.image_id == id && p.placement_id == placement_id));
         self.placements.push(Placement {
             image_id: id,
+            placement_id,
             col,
             row,
             cols: control.cols.unwrap_or(0),
             rows: control.rows.unwrap_or(0),
+            crop,
+            z,
             alt: self.alt_screen,
             marker: None,
         });
@@ -580,6 +846,7 @@ impl KittyStore {
         if self.placements.len() > MAX_IMAGES {
             self.placements.remove(0);
         }
+        Some((cols, rows))
     }
 
     // §7 Screen scan + geometry helpers.
@@ -593,10 +860,11 @@ impl KittyStore {
         inner: (u16, u16, u16, u16),
         cell_px: (u32, u32),
     ) -> Vec<PaneGraphic> {
-        let mut out = Vec::new();
+        let mut out: Vec<(i32, PaneGraphic)> = Vec::new();
         self.placeholders(screen, pane_id, inner, &mut out);
         self.direct(screen, pane_id, inner, cell_px, &mut out);
-        out
+        out.sort_by_key(|(z, _)| *z);
+        out.into_iter().map(|(_, g)| g).collect()
     }
 
     /// GPU cell size in pixels, pushed by the pane whenever it changes.
@@ -632,7 +900,7 @@ impl KittyStore {
         screen: &vt100::Screen,
         pane_id: usize,
         inner: (u16, u16, u16, u16),
-        out: &mut Vec<PaneGraphic>,
+        out: &mut Vec<(i32, PaneGraphic)>,
     ) {
         let (rows, cols) = screen.size();
         // colour -> placeholder cells, in row-major screen order.
@@ -677,29 +945,44 @@ impl KittyStore {
                 }
             };
             let (minx, miny, maxx, maxy) = full;
-            let full_w = (maxx - minx + 1) as f32;
-            let full_h = (maxy - miny + 1) as f32;
+            let full_w = f32::from(maxx.saturating_sub(minx).saturating_add(1));
+            let full_h = f32::from(maxy.saturating_sub(miny).saturating_add(1));
+            let crop = self.virtual_crop.get(&id).copied().unwrap_or([0, 0, 0, 0]);
+            let crop_uv = crop_uv(img.width, img.height, crop);
+            let has_crop = crop[0] != 0 || crop[1] != 0 || crop[2] != 0 || crop[3] != 0;
             for (placement, (x, y, w, h)) in placeholder_rects(&cells).into_iter().enumerate() {
-                out.push(PaneGraphic {
-                    key: graphic_key(pane_id, id, img.generation),
-                    placement: placement as u32,
-                    image_id: id,
-                    cells: (
-                        inner.0.saturating_add(x),
-                        inner.1.saturating_add(y),
-                        w,
-                        h,
-                    ),
-                    uv: [
-                        (x - minx) as f32 / full_w,
-                        (y - miny) as f32 / full_h,
-                        (x + w - minx) as f32 / full_w,
-                        (y + h - miny) as f32 / full_h,
-                    ],
-                    image: img.rgba.clone(),
-                    width: img.width,
-                    height: img.height,
-                });
+                let fx0 = f32::from(x.saturating_sub(minx)) / full_w;
+                let fy0 = f32::from(y.saturating_sub(miny)) / full_h;
+                let fx1 = f32::from(x.saturating_add(w).saturating_sub(minx)) / full_w;
+                let fy1 = f32::from(y.saturating_add(h).saturating_sub(miny)) / full_h;
+                let uv = if has_crop {
+                    [
+                        crop_uv[0] + fx0 * (crop_uv[2] - crop_uv[0]),
+                        crop_uv[1] + fy0 * (crop_uv[3] - crop_uv[1]),
+                        crop_uv[0] + fx1 * (crop_uv[2] - crop_uv[0]),
+                        crop_uv[1] + fy1 * (crop_uv[3] - crop_uv[1]),
+                    ]
+                } else {
+                    [fx0, fy0, fx1, fy1]
+                };
+                out.push((
+                    0,
+                    PaneGraphic {
+                        key: graphic_key(pane_id, id, img.generation),
+                        placement: u32::try_from(placement).unwrap_or(u32::MAX),
+                        image_id: id,
+                        cells: (
+                            inner.0.saturating_add(x),
+                            inner.1.saturating_add(y),
+                            w,
+                            h,
+                        ),
+                        uv,
+                        image: img.rgba.clone(),
+                        width: img.width,
+                        height: img.height,
+                    },
+                ));
             }
         }
     }
@@ -712,7 +995,7 @@ impl KittyStore {
         pane_id: usize,
         inner: (u16, u16, u16, u16),
         cell_px: (u32, u32),
-        out: &mut Vec<PaneGraphic>,
+        out: &mut Vec<(i32, PaneGraphic)>,
     ) {
         let alt = screen.alternate_screen();
         let (screen_rows, screen_cols) = screen.size();
@@ -731,21 +1014,24 @@ impl KittyStore {
             {
                 continue;
             }
-            out.push(PaneGraphic {
-                key: graphic_key(pane_id, p.image_id, img.generation),
-                placement: 0,
-                image_id: p.image_id,
-                cells: (
-                    inner.0.saturating_add(p.col),
-                    inner.1.saturating_add(p.row),
-                    cols,
-                    rows,
-                ),
-                uv: [0.0, 0.0, 1.0, 1.0],
-                image: img.rgba.clone(),
-                width: img.width,
-                height: img.height,
-            });
+            out.push((
+                p.z,
+                PaneGraphic {
+                    key: graphic_key(pane_id, p.image_id, img.generation),
+                    placement: p.placement_id,
+                    image_id: p.image_id,
+                    cells: (
+                        inner.0.saturating_add(p.col),
+                        inner.1.saturating_add(p.row),
+                        cols,
+                        rows,
+                    ),
+                    uv: crop_uv(img.width, img.height, p.crop),
+                    image: img.rgba.clone(),
+                    width: img.width,
+                    height: img.height,
+                },
+            ));
         }
     }
 
@@ -773,10 +1059,27 @@ pub(crate) fn parse_control(s: &str) -> Control {
             "i" | "I" => c.id = v.parse().ok(),
             "c" => c.cols = v.parse().ok(),
             "r" => c.rows = v.parse().ok(),
-            "m" => c.more = v == "1",
-            "U" => c.virtual_placement = v == "1",
-            "o" => c.compression = v == "z",
+            "m" => {
+                c.more = v == "1";
+                c.more_set = true;
+            }
+            "U" => {
+                c.virtual_placement = v == "1";
+                c.virtual_placement_set = true;
+            }
+            "o" => {
+                c.compression = v == "z";
+                c.compression_set = true;
+            }
             "d" => c.delete = v.chars().next(),
+            "x" => c.crop_x = v.parse().ok(),
+            "y" => c.crop_y = v.parse().ok(),
+            "w" => c.crop_w = v.parse().ok(),
+            "h" => c.crop_h = v.parse().ok(),
+            "p" => c.placement_id = v.parse().ok(),
+            "z" => c.z_index = v.parse().ok(),
+            "C" => c.cursor_policy = v.chars().next(),
+            "q" => c.quiet = v.parse().ok(),
             _ => {}
         }
     }
@@ -1007,8 +1310,62 @@ fn div_ceil_u32(a: u32, b: u32) -> u32 {
     a.div_ceil(b)
 }
 
-/// Cell rectangle of a placement: explicit `c`/`r` when both are given,
-/// otherwise derived from the image's pixel size and the cell size.
+/// `a / b` rounded up for wide intermediates.
+fn div_ceil_u128(a: u128, b: u128) -> u128 {
+    if b == 0 {
+        return 0;
+    }
+    a.div_ceil(b)
+}
+
+/// Saturating conversion of a cell count to `u16`.
+fn clamp_u16(v: u128) -> u16 {
+    u16::try_from(v).unwrap_or(u16::MAX)
+}
+
+/// Source crop tuple from a control string.
+fn crop_tuple(control: &Control) -> [u32; 4] {
+    [
+        control.crop_x.unwrap_or(0),
+        control.crop_y.unwrap_or(0),
+        control.crop_w.unwrap_or(0),
+        control.crop_h.unwrap_or(0),
+    ]
+}
+
+/// Normalised source UV rectangle `[u0, v0, u1, v1]` for a pixel crop.
+fn crop_uv(width: u32, height: u32, crop: [u32; 4]) -> [f32; 4] {
+    if width == 0 || height == 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let x = crop[0].min(width.saturating_sub(1));
+    let y = crop[1].min(height.saturating_sub(1));
+    let cw = if crop[2] == 0 {
+        width.saturating_sub(x).max(1)
+    } else {
+        crop[2].min(width.saturating_sub(x)).max(1)
+    };
+    let ch = if crop[3] == 0 {
+        height.saturating_sub(y).max(1)
+    } else {
+        crop[3].min(height.saturating_sub(y)).max(1)
+    };
+    let ratio = |v: u32, total: u32| -> f32 {
+        let v16 = u16::try_from(v).unwrap_or(u16::MAX);
+        let t16 = u16::try_from(total.max(1)).unwrap_or(u16::MAX);
+        f32::from(v16) / f32::from(t16)
+    };
+    [
+        ratio(x, width),
+        ratio(y, height),
+        ratio(x.saturating_add(cw), width).min(1.0),
+        ratio(y.saturating_add(ch), height).min(1.0),
+    ]
+}
+
+/// Cell rectangle of a placement: explicit `c`/`r` when both are given, one
+/// derived with the image aspect ratio when only one is given, otherwise both
+/// derived from the image's pixel size and the cell size.
 fn placement_cells(
     cols: u16,
     rows: u16,
@@ -1016,13 +1373,28 @@ fn placement_cells(
     height: u32,
     (cell_w, cell_h): (u32, u32),
 ) -> (u16, u16) {
-    if cols > 0 && rows > 0 {
-        (cols, rows)
-    } else {
-        (
-            div_ceil_u32(width, cell_w.max(1)).min(u16::MAX as u32) as u16,
-            div_ceil_u32(height, cell_h.max(1)).min(u16::MAX as u32) as u16,
-        )
+    let cw = u64::from(cell_w.max(1));
+    let ch = u64::from(cell_h.max(1));
+    let w = u64::from(width.max(1));
+    let h = u64::from(height.max(1));
+    match (cols, rows) {
+        (c, r) if c > 0 && r > 0 => (c, r),
+        (c, 0) if c > 0 => {
+            // Preserve aspect ratio: rows = ceil(c * cell_w * h / (w * cell_h)).
+            let num = u128::from(c) * u128::from(cw) * u128::from(h);
+            let den = u128::from(w) * u128::from(ch);
+            (c, clamp_u16(div_ceil_u128(num, den)))
+        }
+        (0, r) if r > 0 => {
+            // Preserve aspect ratio: cols = ceil(r * cell_h * w / (h * cell_w)).
+            let num = u128::from(r) * u128::from(ch) * u128::from(w);
+            let den = u128::from(h) * u128::from(cw);
+            (clamp_u16(div_ceil_u128(num, den)), r)
+        }
+        _ => (
+            clamp_u16(u128::from(div_ceil_u32(width, cell_w.max(1)))),
+            clamp_u16(u128::from(div_ceil_u32(height, cell_h.max(1)))),
+        ),
     }
 }
 
