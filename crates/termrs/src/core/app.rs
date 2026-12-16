@@ -1084,13 +1084,6 @@ impl App {
         let theme = config.theme.resolve();
         let font_size = config.general.font_size.max(6);
         let db_path = config.commands_db_path();
-        let db = match CommandDb::open(&db_path) {
-            Ok(d) => Some(d),
-            Err(e) => {
-                log::warn!("command db: {e}");
-                None
-            }
-        };
         let (mcp_query_tx, mcp_query_rx) = crossbeam_channel::unbounded();
         let (share_query_tx, share_query_rx) = crossbeam_channel::unbounded();
         let mut app = Self {
@@ -1102,7 +1095,7 @@ impl App {
             menu: MenuState::new(Vec::new()),
             menu_open: false,
             palette: None,
-            db,
+            db: None,
             db_path,
             command_picker: None,
             command_form: None,
@@ -1171,6 +1164,17 @@ impl App {
             app.layout_path.display()
         );
         Ok(app)
+    }
+
+    /// Open the saved-command database on first use. Failure is logged and
+    /// left as `None` so the rest of the app keeps working without commands.
+    fn ensure_db(&mut self) {
+        if self.db.is_none() {
+            match CommandDb::open(&self.db_path) {
+                Ok(db) => self.db = Some(db),
+                Err(e) => log::warn!("command db: {e}"),
+            }
+        }
     }
 
     /// Advance spinner clock; returns time since last frame for tachyonfx.
@@ -2900,6 +2904,7 @@ impl App {
             self.status = format!("cheat.sh: no commands found for {:?}", import.topic);
             return true;
         }
+        self.ensure_db();
         let existing: std::collections::HashSet<String> = match &self.db {
             Some(db) => db
                 .all()
@@ -2986,6 +2991,7 @@ impl App {
     /// Add the ticked import rows to the database, then open the command
     /// picker for a final review.
     fn submit_cheat_import(&mut self) {
+        self.ensure_db();
         let Some(p) = self.cheat_picker.as_ref() else {
             return;
         };
@@ -3048,6 +3054,7 @@ impl App {
         // so pass a snapshot for the worker thread instead of dumping every
         // command into the first prompt.
         let saved: Vec<SavedCommand> = if self.config.ai.use_command_db {
+            self.ensure_db();
             match &self.db {
                 Some(db) => db.all().unwrap_or_default(),
                 None => Vec::new(),
@@ -3894,6 +3901,7 @@ impl App {
 
     /// Open the saved-command picker (ctrl+r), loading the database fresh.
     pub(crate) fn open_commands(&mut self) {
+        self.ensure_db();
         let Some(db) = &self.db else {
             self.status = format!(
                 "commands: database unavailable ({})",
@@ -3953,6 +3961,7 @@ impl App {
             return;
         }
         if let Some(id) = delete {
+            self.ensure_db();
             if let Some(db) = &self.db
                 && let Err(e) = db.delete(id)
             {
@@ -3983,6 +3992,7 @@ impl App {
 
     /// Type a saved command into the focused pane and run it.
     fn run_saved(&mut self, id: i64, text: String) {
+        self.ensure_db();
         if let Some(db) = &self.db
             && let Err(e) = db.mark_used(id)
         {
@@ -4076,6 +4086,7 @@ impl App {
         // Do the DB write first, then (for an edit) refresh the picker so
         // the changed row shows; set the status last so the refresh's clear
         // does not wipe the message.
+        self.ensure_db();
         let outcome: Result<String, String> = match &self.db {
             Some(db) => match form.edit_id {
                 Some(id) => db
@@ -4755,17 +4766,12 @@ impl App {
         }
         // `[window]` (backdrop, decorations, theme for rebuilds) is picked
         // up by the window host, which mirrors this config every frame.
-        // Reopen the command database if its path changed.
+        // Drop the command database handle if its path changed; it reopens
+        // lazily on next use at the new path.
         let db_path = self.config.commands_db_path();
         if db_path != self.db_path {
             self.db_path = db_path;
-            self.db = match CommandDb::open(&self.db_path) {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    log::warn!("command db: {e}");
-                    None
-                }
-            };
+            self.db = None;
         }
     }
 
