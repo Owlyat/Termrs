@@ -1433,6 +1433,24 @@ impl App {
         self.image.as_ref().map(|i| i.rgba.clone())
     }
 
+    /// True while a menu dropdown or overlay covers pane cells, so pane
+    /// graphics drawn after the text buffer must be hidden (textures stay
+    /// cached in the GPU post-processor and reappear when the overlay closes).
+    pub fn covers_pane_graphics(&self) -> bool {
+        self.menu_open
+            || self.about
+            || self.prompt.is_some()
+            || self.scrollback.is_some()
+            || self.palette.is_some()
+            || self.command_picker.is_some()
+            || self.command_form.is_some()
+            || self.command_args.is_some()
+            || self.cheat_picker.is_some()
+            || self.font_picker.is_some()
+            || self.env_editor.is_some()
+            || self.image.is_some()
+    }
+
     /// Kitty graphics for every visible pane of the current workspace,
     /// anchored to each pane's inner cell rectangle. The window host turns the
     /// cell rects into physical pixels and uploads the textures. Panes keep
