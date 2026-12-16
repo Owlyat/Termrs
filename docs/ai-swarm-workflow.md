@@ -85,3 +85,22 @@ flamegraph -o perf.svg -- target/release/termrs.exe --version
 | Branch | Kind | Result |
 |--------|------|--------|
 | `feature/ai-swarm-workflow` | docs | workflow established |
+| `feature/perf-server-harness` | test/perf | `scripts/perf_harness.py`: size, CLI, selftest, isolated `--server --master` HTTP control/readiness/latency |
+| `fix/release-fat-lto` | perf/size | release binary 23,276,032 → 21,242,368 bytes (-8.7%) |
+| `fix/mcp-drop-auth` | perf/size | vendored `rust-mcp-axum` without unused auth feature; removes `aws-lc-sys`/`jsonwebtoken`; binary → 21,213,184 bytes; release build 5m05 → 3m54 |
+| `fix/font-load-dedupe` | perf/startup | parse primary/fallback font once instead of per fallback |
+| `fix/lazy-command-db` | perf/startup | SQLite command DB opened on first use, no boot side effects |
+| `refactor/extract-overlays` | refactor | overlay/picker state moved to `core/overlays.rs`; `app.rs` 6119 → 5297 lines |
+| `refactor/ui-overlay-helpers` | refactor | shared popup/query/fuzzy/scroll UI helpers; -30 LOC |
+| `refactor/picker-query-core` | refactor | shared `PickerQuery` trait + `push_query_text`; removes duplicated picker logic and `as` casts |
+| `fix/ai-doc-warnings` | fix | clippy zero warnings |
+
+### Measured final (from baseline above)
+
+- binary: 23,276,032 → **21,201,408 bytes** (-2,074,624, -8.9%)
+- CLI startup: ~63 ms median (unchanged, spawn-bound)
+- selftest (window+GPU+fonts): ~671 → **644 ms**
+- server isolated startup: TCP-ready ~683–696 ms, `/status`-ready median ~706 ms
+- `/status` latency median ~16.4 ms; `/screenshot` ~16.6 ms; control round-trip and `/quit` pass
+- release-profile tests that executed: `env_tests` (8), `cli_smoke` (3), `ui_tests` (9), `font_tests` (10), `config_tests` (18) all pass
+- flamegraph: `flamegraph -o flame.svg -- target/release/termrs.exe --selftest ...` produces an SVG on this host; release is stripped so frames show addresses — rebuild with `CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1` (or debug) for symbol names.
