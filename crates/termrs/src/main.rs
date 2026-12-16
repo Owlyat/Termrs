@@ -36,6 +36,8 @@ mod keys;
 mod mouse;
 #[path = "core/commands_db.rs"]
 mod commands_db;
+#[path = "core/envcfg.rs"]
+mod envcfg;
 #[path = "core/cheatsheet.rs"]
 mod cheatsheet;
 #[path = "core/clipboard.rs"]

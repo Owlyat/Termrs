@@ -1134,6 +1134,7 @@ pub(crate) struct PromptFiles {
 
 impl PromptFiles {
     /// Number of temp files created for this invocation (mainly for tests).
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.files.len()
     }

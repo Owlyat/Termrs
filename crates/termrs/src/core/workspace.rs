@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crossbeam_channel::Sender;
 use ratatui::layout::Rect;
 
+use crate::envcfg::EnvOverlay;
 use crate::layout::TreeLayout;
 use crate::pty::Pane;
 
@@ -195,6 +196,7 @@ impl Node {
         scrollback: usize,
         rt: &tokio::runtime::Handle,
         wake: &Sender<()>,
+        env: &EnvOverlay,
     ) -> Result<Node, String> {
         match layout {
             TreeLayout::Pane => {
@@ -204,14 +206,14 @@ impl Node {
                     std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
                 });
                 *dir_idx += 1;
-                panes.push(Pane::spawn_in(id, shell, scrollback, rt, wake, &cwd)?);
+                panes.push(Pane::spawn_in(id, shell, scrollback, rt, wake, &cwd, env)?);
                 Ok(Node::Pane(id))
             }
             TreeLayout::Split { first, second, .. } => {
                 let a =
-                    Node::from_layout(first, panes, next_id, dirs, dir_idx, shell, scrollback, rt, wake)?;
+                    Node::from_layout(first, panes, next_id, dirs, dir_idx, shell, scrollback, rt, wake, env)?;
                 let b =
-                    Node::from_layout(second, panes, next_id, dirs, dir_idx, shell, scrollback, rt, wake)?;
+                    Node::from_layout(second, panes, next_id, dirs, dir_idx, shell, scrollback, rt, wake, env)?;
                 Ok(Node::Split {
                     dir: layout.direction(),
                     ratio: layout.ratio(),
@@ -294,9 +296,11 @@ impl Workspace {
         scrollback: usize,
         rt: &tokio::runtime::Handle,
         wake: &Sender<()>,
+        env: &EnvOverlay,
     ) -> Result<Self, String> {
         let id = alloc_pane_id();
-        let pane = Pane::spawn(id, shell, scrollback, rt, wake)?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let pane = Pane::spawn_in(id, shell, scrollback, rt, wake, &cwd, env)?;
         Ok(Self {
             name,
             panes: vec![pane],
@@ -319,6 +323,7 @@ impl Workspace {
     /// its saved directory). `dirs` holds one directory per leaf in visual
     /// order; short/extra entries fall back to the process directory / are
     /// ignored, so old layout files without directories still load.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_layout(
         name: &str,
         layout: &TreeLayout,
@@ -327,6 +332,7 @@ impl Workspace {
         scrollback: usize,
         rt: &tokio::runtime::Handle,
         wake: &Sender<()>,
+        env: &EnvOverlay,
     ) -> Result<Self, String> {
         let mut panes = Vec::new();
         let mut next_id = 0usize;
@@ -338,7 +344,7 @@ impl Workspace {
             ));
         }
         let root = Node::from_layout(
-            layout, &mut panes, &mut next_id, dirs, &mut dir_idx, shell, scrollback, rt, wake,
+            layout, &mut panes, &mut next_id, dirs, &mut dir_idx, shell, scrollback, rt, wake, env,
         )?;
         if panes.is_empty() {
             return Err("layout had no panes".into());
@@ -481,6 +487,7 @@ impl Workspace {
         shell: &str,
         scrollback: usize,
         rt: &tokio::runtime::Handle,
+        env: &EnvOverlay,
     ) -> Result<usize, String> {
         // A maximized pane hides the tree a split would extend: restore
         // first so the new pane is actually visible.
@@ -496,7 +503,7 @@ impl Workspace {
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
             });
         log::debug!("split pane {id} in {}", cwd.display());
-        let pane = Pane::spawn_in(id, shell, scrollback, rt, &self.wake.clone(), &cwd)?;
+        let pane = Pane::spawn_in(id, shell, scrollback, rt, &self.wake.clone(), &cwd, env)?;
         self.panes.push(pane);
         let old = self.focused;
         let replacement = Node::Split {

@@ -24,6 +24,10 @@ emulates each pane with `vt100`.
 - **AI command assist** — ask any local/remote CLI (ollama, `llm`, `aichat`,
   `sgpt`, …) for a command; the answer is typed into the pane for you to
   confirm, never executed silently.
+- **Environment variable editor** — palette "Environment variables" opens a
+  vim-style editor (Normal/Insert, `j/k/h/l`, `i/a/A/I`, `x`, `dd`, `n`, `r`)
+  for a per-user overlay (`env.toml`) applied to new panes on Windows, macOS
+  and Linux.
 - **MCP server (per pane)** — expose one pane to an MCP client so an AI agent
   can run commands, press keys, click, read the screen, and take screenshots.
   Useful for TUI debugging.

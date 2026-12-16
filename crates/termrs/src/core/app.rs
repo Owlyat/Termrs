@@ -5,13 +5,14 @@ use std::path::PathBuf;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders};
-use ratatui_textarea::{Input, Key as TaKey, TextArea};
+use ratatui_textarea::TextArea;
 use tachyonfx::EffectManager;
 use throbber_widgets_tui::ThrobberState;
 use tui_menu::{MenuEvent, MenuItem, MenuState};
 
 use crate::commands_db::{self, CommandDb, SavedCommand};
 use crate::config::{Config, FxKind, ThemeColors};
+use crate::envcfg::{self, EnvEditor, EnvEditorAction, EnvOverlay, textarea_input};
 use crate::font::FontEntry;
 use crate::image_view::ImageView;
 use crate::keys::{self, Key, KeyKind, KeyPress, Mods};
@@ -146,6 +147,7 @@ pub enum Mode {
     Commands,
     CheatPicker,
     FontPicker,
+    EnvEditor,
     Menu,
     Prompt,
     Normal,
@@ -203,6 +205,7 @@ pub enum Command {
     ZoomReset,
     ChangeFont,
     AskAi,
+    EnvEditor,
     ImportCheat,
     Help,
     Quit,
@@ -264,6 +267,7 @@ impl Command {
         (Command::ZoomReset, "Zoom reset"),
         (Command::ChangeFont, "Change font..."),
         (Command::AskAi, "Ask AI for a command"),
+        (Command::EnvEditor, "Environment variables (vim editor)"),
         (Command::ImportCheat, "Import commands from cheat.sh"),
         (Command::Help, "Help"),
         (Command::Quit, "Quit"),
@@ -350,6 +354,7 @@ pub fn help_rows(k: &crate::config::Keys) -> Vec<HelpRow> {
         "Reload config",
         "Change font",
         "Ask AI for a command",
+        "Environment variables",
         "Import commands from cheat.sh",
         "Open / stop MCP server",
         "Share / stop sharing terminal",
@@ -1705,6 +1710,14 @@ pub struct App {
     pub(crate) cheat_picker: Option<CheatPicker>,
     /// Font picker overlay (palette "Change font...").
     pub(crate) font_picker: Option<FontPicker>,
+    /// Committed environment overlay applied to newly spawned panes.
+    pub(crate) env: EnvOverlay,
+    /// Where the overlay is persisted (server mode uses a temp file).
+    env_path: PathBuf,
+    /// Startup load error; the first save backs up the malformed file first.
+    env_load_error: Option<String>,
+    /// Modal environment-variable editor (palette "Environment variables").
+    pub(crate) env_editor: Option<EnvEditor>,
     /// CPU-rasterized preview of the highlighted font, shown through the
     /// image overlay while the picker is open.
     font_preview: Option<FontPreview>,
@@ -1840,17 +1853,29 @@ impl App {
         };
         let shell = config.general.shell.clone();
         let scrollback = config.general.scrollback;
+        let env_path = if server_mode {
+            std::env::temp_dir().join("termrs-server-env.toml")
+        } else {
+            config.env_path()
+        };
+        let (env, env_load_error) = match EnvOverlay::load(&env_path) {
+            Ok(o) => (o, None),
+            Err(e) => {
+                log::warn!("env overlay {}: {e}; ignoring", env_path.display());
+                (EnvOverlay::default(), Some(e.to_string()))
+            }
+        };
 
         let workspaces = if server_mode {
-            Workspace::new("main".into(), &shell, scrollback, rt, wake)
+            Workspace::new("main".into(), &shell, scrollback, rt, wake, &env)
                 .map(|w| vec![w])
                 .unwrap_or_default()
         } else {
             LayoutFile::load(&layout_path)
-                .map(|f| f.build(&shell, scrollback, rt, wake))
+                .map(|f| f.build(&shell, scrollback, rt, wake, &env))
                 .filter(|ws| !ws.is_empty())
                 .unwrap_or_else(|| {
-                    Workspace::new("main".into(), &shell, scrollback, rt, wake)
+                    Workspace::new("main".into(), &shell, scrollback, rt, wake, &env)
                         .map(|w| vec![w])
                         .unwrap_or_default()
                 })
@@ -1886,6 +1911,10 @@ impl App {
             command_args: None,
             cheat_picker: None,
             font_picker: None,
+            env,
+            env_path,
+            env_load_error,
+            env_editor: None,
             font_preview: None,
             font_preview_tx: None,
             font_preview_rx: None,
@@ -2517,7 +2546,8 @@ impl App {
                 let shell = self.config.general.shell.clone();
                 let sb = self.config.general.scrollback;
                 let rt = self.rt.clone();
-                match self.ws_mut().split(dir, &shell, sb, &rt) {
+                let env = self.env.clone();
+                match self.ws_mut().split(dir, &shell, sb, &rt, &env) {
                     Ok(id) => {
                         self.queue_fx(id, FxKind::Fresh);
                         id
@@ -3142,11 +3172,13 @@ impl App {
         let shell = self.config.general.shell.clone();
         let scrollback = self.config.general.scrollback;
         let rt = self.rt.clone();
+        let env = self.env.clone();
         match self.ws_mut().split(
             crate::workspace::SplitDir::Vertical,
             &shell,
             scrollback,
             &rt,
+            &env,
         ) {
             Ok(new_id) => {
                 let cmd = args.join(" ");
@@ -3246,6 +3278,10 @@ impl App {
                 self.handle_font_picker_key(ev);
                 return true;
             }
+            Mode::EnvEditor => {
+                self.handle_env_editor_key(&ev);
+                return true;
+            }
             Mode::Menu => {
                 self.handle_menu_key(ev);
                 return true;
@@ -3336,6 +3372,8 @@ impl App {
             Mode::CheatPicker
         } else if self.font_picker.is_some() {
             Mode::FontPicker
+        } else if self.env_editor.is_some() {
+            Mode::EnvEditor
         } else if self.menu_open {
             Mode::Menu
         } else if self.prompt.is_some() {
@@ -3877,7 +3915,8 @@ impl App {
         let shell = self.config.general.shell.clone();
         let sb = self.config.general.scrollback;
         let rt = self.rt.clone();
-        match self.ws_mut().split(dir, &shell, sb, &rt) {
+        let env = self.env.clone();
+        match self.ws_mut().split(dir, &shell, sb, &rt, &env) {
             Ok(id) => {
                 self.status.clear();
                 self.queue_fx(id, FxKind::Fresh);
@@ -4015,6 +4054,11 @@ impl App {
     /// Font picker overlay state, mutable (rendering probes monospace flags).
     pub fn font_picker_mut(&mut self) -> Option<&mut FontPicker> {
         self.font_picker.as_mut()
+    }
+
+    /// Environment-variable editor state, mutable (renderer caches geometry).
+    pub fn env_editor_mut(&mut self) -> Option<&mut EnvEditor> {
+        self.env_editor.as_mut()
     }
 
     /// Preview metadata for the window host: ((path, title px), w, h).
@@ -4550,6 +4594,75 @@ impl App {
         self.status.clear();
     }
 
+    /// Open the environment-variable editor on the committed overlay.
+    fn open_env_editor(&mut self) {
+        let base = envcfg::current_env();
+        let mut ed = EnvEditor::open(base, self.env.clone());
+        if let Some(err) = &self.env_load_error {
+            ed.notice = Some(format!(
+                "env.toml unreadable ({err}); first save backs it up to env.toml.bak"
+            ));
+        }
+        self.env_editor = Some(ed);
+        self.status.clear();
+    }
+
+    /// Route one key to the env editor; persist/rollback on commit.
+    fn handle_env_editor_key(&mut self, ev: &KeyPress) {
+        let action = match self.env_editor.as_mut() {
+            Some(ed) => ed.handle_key(ev),
+            None => return,
+        };
+        match action {
+            EnvEditorAction::None => {}
+            EnvEditorAction::Close => {
+                self.env_editor = None;
+                self.status.clear();
+            }
+            EnvEditorAction::Commit => {
+                let path = self.env_path.clone();
+                if self.env_load_error.is_some() {
+                    let backup = path.with_extension("toml.bak");
+                    match std::fs::rename(&path, &backup) {
+                        Ok(()) => self.env_load_error = None,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            self.env_load_error = None;
+                        }
+                        Err(e) => {
+                            if let Some(ed) = self.env_editor.as_mut() {
+                                ed.notice = Some(format!(
+                                    "backup {} failed: {e}",
+                                    backup.display()
+                                ));
+                            }
+                            return;
+                        }
+                    }
+                }
+                let saved = self.env_editor.as_ref().map(|ed| ed.overlay.save(&path));
+                match saved {
+                    Some(Ok(())) => {
+                        if let Some(ed) = self.env_editor.as_ref() {
+                            self.env = ed.overlay.clone();
+                            let set = ed.overlay.set.len();
+                            let unset = ed.overlay.unset.len();
+                            self.status =
+                                format!("environment saved ({set} set, {unset} unset)");
+                        }
+                    }
+                    Some(Err(e)) => {
+                        let committed = self.env.clone();
+                        if let Some(ed) = self.env_editor.as_mut() {
+                            ed.reset_to(committed);
+                            ed.notice = Some(format!("save failed: {e}"));
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
     /// Keys while the palette is open (modal): type to fuzzy-filter, arrows
     /// or ctrl+n/p to move, Enter to run, Esc to close.
     fn handle_palette_key(&mut self, ev: KeyPress) {
@@ -4928,6 +5041,7 @@ impl App {
             Command::ZoomReset => self.zoom_reset(),
             Command::ChangeFont => self.open_font_picker(),
             Command::AskAi => self.prompt = Some(Prompt::open(PromptKind::AskAi)),
+            Command::EnvEditor => self.open_env_editor(),
             Command::ImportCheat => {
                 self.prompt = Some(Prompt::open(PromptKind::CheatSheet));
             }
@@ -5215,6 +5329,16 @@ impl App {
         // Any button activity starts a fresh gesture: drop the motion
         // coalescing cache so the next move reports even at the same cell.
         self.last_mouse_cell = None;
+        // The modal env editor owns all clicks: no hidden menu/pane focus.
+        if self.mode() == Mode::EnvEditor {
+            if pressed
+                && button == crate::mouse::MouseButton::Left
+                && let Some(ed) = self.env_editor.as_mut()
+            {
+                ed.click(col, row);
+            }
+            return MouseClickOutcome::Menu;
+        }
         // Menu bar clicks work even with `[mouse] enabled = false`: the
         // switch only gates forwarding to terminal apps.
         if pressed && button == crate::mouse::MouseButton::Left {
@@ -5845,7 +5969,8 @@ impl App {
         let sb = self.config.general.scrollback;
         let rt = self.rt.clone();
         let wake = self.wake.clone();
-        match Workspace::new(name.clone(), &shell, sb, &rt, &wake) {
+        let env = self.env.clone();
+        match Workspace::new(name.clone(), &shell, sb, &rt, &wake, &env) {
             Ok(ws) => {
                 self.workspaces.push(ws);
                 self.current = self.workspaces.len() - 1;
@@ -5873,7 +5998,8 @@ impl App {
         let sb = self.config.general.scrollback;
         let rt = self.rt.clone();
         let wake = self.wake.clone();
-        match Workspace::from_layout(&name, &tree, &dirs, &shell, sb, &rt, &wake) {
+        let env = self.env.clone();
+        match Workspace::from_layout(&name, &tree, &dirs, &shell, sb, &rt, &wake, &env) {
             Ok(ws) => {
                 let panes = ws.leaf_ids().len();
                 self.workspaces.push(ws);
@@ -5990,33 +6116,4 @@ fn pair_bounds(chars: &[char], col: u16, open: char, close: char) -> Option<(u16
         return None;
     }
     Some((s as u16, e as u16))
-}
-
-/// Translate our backend-agnostic [`KeyPress`] into a `ratatui-textarea`
-/// [`Input`], so prompts keep their Emacs-style editing without crossterm.
-fn textarea_input(ev: &KeyPress) -> Input {
-    Input {
-        key: match ev.key {
-            Key::Char(c) => TaKey::Char(c),
-            Key::Space => TaKey::Char(' '),
-            Key::Enter => TaKey::Enter,
-            Key::Esc => TaKey::Esc,
-            Key::Tab | Key::BackTab => TaKey::Tab,
-            Key::Backspace => TaKey::Backspace,
-            Key::Delete => TaKey::Delete,
-            Key::Up => TaKey::Up,
-            Key::Down => TaKey::Down,
-            Key::Left => TaKey::Left,
-            Key::Right => TaKey::Right,
-            Key::Home => TaKey::Home,
-            Key::End => TaKey::End,
-            Key::PageUp => TaKey::PageUp,
-            Key::PageDown => TaKey::PageDown,
-            Key::F(n) => TaKey::F(n),
-            Key::Insert => TaKey::Null,
-        },
-        ctrl: ev.mods.contains(Mods::CONTROL),
-        alt: ev.mods.contains(Mods::ALT),
-        shift: ev.mods.contains(Mods::SHIFT),
-    }
 }
