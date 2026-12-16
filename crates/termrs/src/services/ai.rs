@@ -1183,8 +1183,8 @@ fn quote_path(path: &std::path::Path) -> String {
 /// Substitute `{prompt}` / `{question}` in the configured AI command line.
 ///
 /// Each placeholder is replaced by a **quoted path to a temp file** containing
-/// the text: `{prompt}` holds the full conversation (system prompt + question
-/// + any probe feedback), `{question}` holds only the raw question. The text
+/// the text: `{prompt}` holds the full conversation (system prompt, question
+/// and any probe feedback), `{question}` holds only the raw question. The text
 /// itself never becomes shell syntax — the conversation embeds model replies,
 /// saved commands and scraped help output, so pasting it into a line handed to
 /// `sh -c` / `cmd /C` would let the model run arbitrary commands on the host
