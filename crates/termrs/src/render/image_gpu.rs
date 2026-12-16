@@ -867,7 +867,7 @@ fn build_text_stage(
     });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("termrs text pl"),
-        bind_group_layouts: &[&layout],
+        bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -926,7 +926,7 @@ fn build_image_stage(
     });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("termrs image pl"),
-        bind_group_layouts: &[&layout],
+        bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -982,11 +982,11 @@ fn build_braille_pipeline(
             module: &shader,
             entry_point: Some("vs"),
             compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: BRAILLE_VERTEX_BYTES as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,

@@ -265,9 +265,9 @@ impl TermrsWindow {
             // device" and then falls back anyway. PRIMARY keeps Vulkan on
             // Linux, DX12/Metal elsewhere.
             .with_instance(ratatui_wgpu::wgpu::Instance::new(
-                &ratatui_wgpu::wgpu::InstanceDescriptor {
+                ratatui_wgpu::wgpu::InstanceDescriptor {
                     backends: ratatui_wgpu::wgpu::Backends::PRIMARY,
-                    ..Default::default()
+                    ..ratatui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle()
                 },
             ))
             .with_width_and_height(Dimensions { width, height })
