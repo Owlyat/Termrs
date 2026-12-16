@@ -68,6 +68,9 @@ termrs-share-proto = { path = "crates/termrs-share-proto" }
 # line, so panes start with the last command (e.g. Clink) already in the prompt.
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }
+# Drop rust-mcp-sdk's "auth" feature (pulls aws-lc-sys/jsonwebtoken) — termrs
+# never configures an auth provider; vendored patch removes those code paths.
+rust-mcp-axum = { path = "vendor/rust-mcp-axum" }
 
 # Deterministic arithmetic policy (safety-critical integer rules): overflow
 # panics identically in every profile instead of wrapping silently in
