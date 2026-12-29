@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{Sender, bounded, unbounded};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui_wgpu::{Builder, Dimensions, Font, WgpuBackend};
@@ -32,6 +32,11 @@ use crate::keys::{self, KeyPress, Mods};
 use crate::ui;
 
 use std::sync::Mutex;
+
+/// Pause after an output event is handled, before the next one is posted.
+/// Posted events outrank paint and input messages (on Windows), so a flood
+/// with no gap would freeze the window.
+const OUTPUT_GAP: Duration = Duration::from_millis(4);
 
 /// Redraw cadence while panes are live (spinner + PTY output).
 const FRAME: Duration = Duration::from_millis(16);
@@ -81,6 +86,8 @@ pub struct TermrsWindow {
     selftest: bool,
     /// Tokio handle for pane readers + the input worker.
     rt: tokio::runtime::Handle,
+    /// Acknowledges an `AppEvent::Output` to the output watcher.
+    output_ack: Option<Sender<()>>,
     /// Sends raw winit keys to the input worker.
     raw_tx: Option<Sender<RawInput>>,
     /// Loop proxy handed to the input worker so it can wake the UI thread.
@@ -204,6 +211,7 @@ impl TermrsWindow {
             selftest,
             rt,
             raw_tx: None,
+            output_ack: None,
             proxy: None,
             font_set: None,
             braille: Arc::new(Mutex::new(Vec::new())),
@@ -486,17 +494,23 @@ impl TermrsWindow {
             Err(e) => return Err(e),
         };
 
-        // Output watcher: pane readers nudge this channel per chunk; each
-        // nudge becomes an immediate poll + redraw instead of waiting for
-        // the 16ms heartbeat.
+        // Output watcher: pane readers nudge this channel per chunk; the
+        // nudges are coalesced into an immediate poll + redraw instead of
+        // waiting for the 16ms heartbeat. Only one event is outstanding: the
+        // UI acknowledges it on `ack_rx` before the next one is posted.
+        let (ack_tx, ack_rx) = bounded::<()>(1);
+        self.output_ack = Some(ack_tx);
         let (act_tx, act_rx) = unbounded::<()>();
         let proxy = self.proxy.take().ok_or("event proxy missing")?;
         let proxy_out = proxy.clone();
         self.rt.spawn_blocking(move || {
             while act_rx.recv().is_ok() {
-                if proxy_out.send_event(AppEvent::Output).is_err() {
+                // One poll covers every nudge queued so far.
+                while act_rx.try_recv().is_ok() {}
+                if proxy_out.send_event(AppEvent::Output).is_err() || ack_rx.recv().is_err() {
                     break;
                 }
+                std::thread::sleep(OUTPUT_GAP);
             }
         });
 
@@ -539,9 +553,6 @@ impl TermrsWindow {
         self.rt.spawn_blocking(move || {
             while let Ok(raw) = raw_rx.recv() {
                 if let Some(press) = keys::from_winit(&raw.event, raw.mods) {
-                    // Translated result, right before dispatch: the pair with
-                    // the raw log above pinpoints any binding mismatch.
-                    log::debug!("press key={:?} mods={:?}", press.key, press.mods);
                     if proxy.send_event(AppEvent::Key(press)).is_err() {
                         break;
                     }
@@ -1118,15 +1129,7 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
                     && matches!(event.state, ElementState::Pressed | ElementState::Released)
                     && let Some(tx) = &self.raw_tx
                 {
-                    // Debug aid: `--debug` reveals exactly what the platform
-                    // reports (letter vs C0 control char).
-                    log::debug!(
-                        "key logical={:?} text={:?} state={:?} mods={:?}",
-                        event.logical_key,
-                        event.text,
-                        event.state,
-                        self.mods
-                    );
+                    // Keys are never logged: they include passwords.
                     // A dead input worker means no keyboard: loud, not silent.
                     if let Err(e) = tx.send(RawInput {
                         event: event.clone(),
@@ -1180,6 +1183,12 @@ impl ApplicationHandler<AppEvent> for TermrsWindow {
                 }
                 if let Some(w) = &self.window {
                     w.request_redraw();
+                }
+                // Full only if already acknowledged, gone only at teardown.
+                if let Some(tx) = &self.output_ack
+                    && let Err(e) = tx.try_send(())
+                {
+                    log::debug!("output ack not sent: {e}");
                 }
             }
         }

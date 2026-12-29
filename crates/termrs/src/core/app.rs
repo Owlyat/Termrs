@@ -1159,7 +1159,7 @@ impl App {
         if let Some(command) = initial_command {
             let focused = app.ws().focused;
             if let Some(pane) = app.ws_mut().pane_mut(focused) {
-                log::info!("initial command: {command}");
+                log::info!("initial command: {} bytes", command.len());
                 pane.write(command.as_bytes());
                 pane.write(b"\n");
             }
@@ -3186,7 +3186,7 @@ impl App {
             }
         });
         self.ai_rx = Some(rx);
-        log::info!("AI question: {question}");
+        log::info!("AI question: {} bytes", question.len());
         self.status = "AI: thinking... (may probe installed tools)".into();
     }
 
@@ -4109,7 +4109,7 @@ impl App {
         {
             log::warn!("command db mark_used: {e}");
         }
-        log::info!("command run: {text}");
+        log::info!("command run: {} bytes", text.len());
         self.run_in_pane(&text);
         self.status = format!("run: {text}");
     }

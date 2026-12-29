@@ -41,6 +41,8 @@ pub struct Pane {
     pub title: String,
     parser: vt100::Parser,
     rx: Receiver<Chunk>,
+    /// Nudges the UI again when a poll leaves output queued.
+    wake: crossbeam_channel::Sender<()>,
     writer: Box<dyn Write + Send>,
     #[allow(dead_code)]
     master: Box<dyn MasterPty + Send>,
@@ -152,6 +154,14 @@ const CWD_MARK: &str = "TERMRS_CWD:";
 
 /// Cap on retained plain-text output per pane (~a few thousand lines).
 const CAPTURE_CAP: usize = 512 * 1024;
+
+/// Size the capture is cut back to once it exceeds [`CAPTURE_CAP`]. The slack
+/// makes trims rare: each one moves everything that is kept.
+const CAPTURE_TRIM_TO: usize = CAPTURE_CAP / 4 * 3;
+
+/// Most PTY bytes one [`Pane::poll`] parses (rounded up to a whole chunk), so a
+/// flooding child cannot keep the UI thread inside the drain loop.
+const POLL_BUDGET: usize = 256 * 1024;
 
 /// Cap on remembered OSC 133 prompt markers (see `Pane::record_output`).
 const MAX_MARKERS: usize = 4096;
@@ -358,6 +368,7 @@ impl Pane {
         // blocking reader simply waits when the UI falls behind.
         let (tx, rx) = bounded::<Chunk>(128);
         let image_wake = wake.clone();
+        let backlog_wake = wake.clone();
         let wake = wake.clone();
         // Cleared when the pane is dropped, so a reader parked on a closed PTY
         // (EOF reads as `Ok(0)` / `EIO`, never a send failure) can exit.
@@ -430,6 +441,7 @@ impl Pane {
             },
             parser: vt100::Parser::new(FALLBACK_ROWS, FALLBACK_COLS, scrollback.max(1)),
             rx,
+            wake: backlog_wake,
             writer,
             master: pair.master,
             child,
@@ -467,7 +479,11 @@ impl Pane {
     pub fn poll(&mut self) -> usize {
         // A finished image decode counts as activity so the pane redraws.
         let mut n = self.kitty.collect_decoded();
-        while let Ok(chunk) = self.rx.try_recv() {
+        let mut parsed = 0;
+        while parsed < POLL_BUDGET
+            && let Ok(chunk) = self.rx.try_recv()
+        {
+            parsed += chunk.raw.len();
             n += chunk.raw.len();
             // Query order matters: the status reply (`ESC[0n`) must go last,
             // after the cell-size and kitty replies, so a capability probe
@@ -494,7 +510,14 @@ impl Pane {
                     log::debug!("pty{}: share mirror failed: {e}", self.id);
                 }
         }
+        let backlog = !self.rx.is_empty();
+        if backlog && let Err(e) = self.wake.send(()) {
+            log::debug!("pty{}: backlog nudge failed: {e}", self.id);
+        }
+        // Not dead until its queued output is shown: the exit handling would
+        // drop it, or print the exit notice in the middle of it.
         if !self.dead
+            && !backlog
             && let Ok(Some(_)) = self.child.try_wait() {
                 self.dead = true;
                 self.parser.process(b"\r\n[termrs] shell exited\r\n");
@@ -561,7 +584,7 @@ impl Pane {
         if self.capture.len() > CAPTURE_CAP {
             // Trim on a char boundary (multibyte text would otherwise panic
             // `String::drain`), keeping marker offsets in sync.
-            let cut = char_floor(&self.capture, self.capture.len() - CAPTURE_CAP);
+            let cut = char_floor(&self.capture, self.capture.len() - CAPTURE_TRIM_TO);
             self.capture.drain(..cut);
             self.last_cmd = self.last_cmd.saturating_sub(cut);
             self.markers.retain_mut(|m| {
