@@ -170,10 +170,13 @@ There is deliberately no MCP tool that quits the application.
 Use **Share terminal (iroh link)** from the palette to publish the focused
 pane. The share page is served at <https://Owlyat.github.io/Termrs/>
 (configurable with `[share] page_url`); the generated link looks like
-`https://Owlyat.github.io/Termrs/#ticket=<ticket>&code=<code>`. It speaks the
-same protocol through the `termrs-share-proto` crate and an iroh QUIC
-connection (with relay fallback). **Stop sharing this terminal** ends the
-session and invalidates the link.
+`https://Owlyat.github.io/Termrs/#ticket=<ticket>&code=<code>`. Starting a
+share also copies the link and opens a modal QR card so a phone can scan it
+directly; `c` re-copies the link, and **Show share QR code** from the palette
+reopens the card after closing it with `esc`/`q`. It speaks the same protocol
+through the `termrs-share-proto` crate and an iroh QUIC connection (with relay
+fallback). **Stop sharing this terminal** ends the session and invalidates the
+link.
 
 ## Companion tools
 

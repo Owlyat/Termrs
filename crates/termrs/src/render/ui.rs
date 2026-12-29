@@ -7,7 +7,7 @@
 //! transitions for splits (dissolve-in) and focus changes (fade flash).
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, StatefulWidget, Wrap};
@@ -195,6 +195,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         render_about(frame, app, centered(area, 80, 70));
     }
 
+    // Modal share-link QR card (scan from a phone).
+    if let Some(qr) = app.share_qr() {
+        render_share_qr(frame, app, qr, area);
+    }
+
     // Image overlay: draw its chrome here; the texture itself is drawn by the
     // GPU post-process pass (crisp, full resolution) at the same rect.
     if let Some(img) = app.image_ref() {
@@ -322,6 +327,144 @@ fn render_about(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(
         Paragraph::new(lines).scroll((app.help_scroll, 0)),
         rows[1],
+    );
+}
+
+/// Modal share QR card: the share link encoded as a QR code using upper-half
+/// block glyphs (two module rows per terminal cell) on an explicit black/white
+/// palette, plus the session code and a copy hint. Falls back to text when the
+/// window is too small to fit the matrix.
+fn render_share_qr(frame: &mut Frame, app: &App, qr: &crate::share::ShareQr, area: Rect) {
+    let accent = accent_or(app, Color::Cyan);
+    let side_u = u16::try_from(qr.side()).unwrap_or(u16::MAX);
+    let rows_u = u16::try_from(qr.rows()).unwrap_or(u16::MAX);
+    let max_w = area.width.saturating_sub(2).max(1);
+    let max_h = area.height.saturating_sub(2).max(1);
+    // Below the matrix: code line + hint/notice line, with room for two wrapped
+    // link lines when the window allows it.
+    let info_h = 4u16;
+    let gap = 1u16;
+    let desired_w = side_u.max(36).saturating_add(2);
+    let desired_h = rows_u
+        .saturating_add(gap)
+        .saturating_add(info_h)
+        .saturating_add(2);
+    let w = desired_w.min(max_w);
+    let h = desired_h.min(max_h);
+    let popup = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" share pane {} · scan QR · esc close ", qr.pane_id))
+        .border_style(Style::default().fg(accent));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    if side_u > inner.width || rows_u > inner.height {
+        let hint = match &qr.notice {
+            Some(n) => format!("{n} · enlarge the window · esc close"),
+            None => "Enlarge the window · c copy link · esc close".to_string(),
+        };
+        let lines = vec![
+            Line::from(Span::styled(
+                "Terminal is too small for the QR code",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!("code {}", qr.code),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                qr.link.clone(),
+                Style::default().fg(Color::Gray),
+            )),
+            Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+        ];
+        frame.render_widget(
+            Paragraph::new(Text::from(lines))
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
+    let qr_area = Rect::new(
+        inner.x + (inner.width - side_u) / 2,
+        inner.y,
+        side_u,
+        rows_u,
+    );
+    let dark = Color::Rgb(0, 0, 0);
+    let light = Color::Rgb(255, 255, 255);
+    let cols = usize::from(side_u);
+    let row_count = usize::from(rows_u);
+    let mut qr_lines: Vec<Line> = Vec::with_capacity(row_count);
+    for row in 0..row_count {
+        let y = row.saturating_mul(2);
+        let mut spans = Vec::with_capacity(cols);
+        for col in 0..cols {
+            let top = qr.is_dark(col, y);
+            let bottom = qr.is_dark(col, y.saturating_add(1));
+            spans.push(Span::styled(
+                "▀",
+                Style::default()
+                    .fg(if top { dark } else { light })
+                    .bg(if bottom { dark } else { light }),
+            ));
+        }
+        qr_lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(Text::from(qr_lines)), qr_area);
+
+    let inner_bottom = inner.y.saturating_add(inner.height);
+    let info_top = inner.y.saturating_add(rows_u).saturating_add(gap);
+    if info_top >= inner_bottom {
+        return;
+    }
+    let info_area = Rect::new(
+        inner.x,
+        info_top,
+        inner.width,
+        inner_bottom.saturating_sub(info_top),
+    );
+    let hint = match &qr.notice {
+        Some(n) => format!("{n} · c copy link · esc close"),
+        None => "c copy link · esc close".to_string(),
+    };
+    let mut info = vec![
+        Line::from(Span::styled(
+            format!("code {}", qr.code),
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+    ];
+    // Wrap the full link into whatever rows remain below the hint.
+    let width = usize::from(info_area.width).max(1);
+    let remaining = usize::from(info_area.height).saturating_sub(info.len());
+    let mut chars = qr.link.chars();
+    for _ in 0..remaining {
+        let line: String = chars.by_ref().take(width).collect();
+        if line.is_empty() {
+            break;
+        }
+        info.push(Line::from(Span::styled(
+            line,
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(info)).alignment(Alignment::Center),
+        info_area,
     );
 }
 

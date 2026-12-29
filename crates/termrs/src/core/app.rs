@@ -84,6 +84,7 @@ pub enum MouseClickOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Image,
+    ShareQr,
     Scrollback,
     Select,
     Palette,
@@ -114,6 +115,7 @@ pub enum Command {
     StopMcp,
     ShareTerminal,
     StopSharing,
+    ShowShareQr,
     ZoomPane,
     FocusNext,
     FocusPrev,
@@ -168,6 +170,7 @@ impl Command {
         (Command::StopMcp, "Stop MCP server in current pane"),
         (Command::ShareTerminal, "Share terminal (iroh link)"),
         (Command::StopSharing, "Stop sharing this terminal"),
+        (Command::ShowShareQr, "Show share QR code"),
         (Command::ZoomPane, "Zoom pane (maximize)"),
         (Command::FocusNext, "Focus next pane"),
         (Command::FocusPrev, "Focus previous pane"),
@@ -992,6 +995,9 @@ pub struct App {
     mcp_query_rx: Option<crossbeam_channel::Receiver<crate::mcp::McpQuery>>,
     /// iroh share sessions keyed by pane id (see `crate::share`).
     share_sessions: std::collections::HashMap<usize, crate::share::ShareSession>,
+    /// Modal QR overlay for a share session (opened by `ShareTerminal` and
+    /// `ShowShareQr`).
+    share_qr: Option<crate::share::ShareQr>,
     /// Snapshot/input requests from share viewers land here; the UI thread
     /// answers them in [`App::poll_share`].
     share_query_tx: crossbeam_channel::Sender<crate::share::ShareQuery>,
@@ -1142,6 +1148,7 @@ impl App {
             mcp_query_tx,
             mcp_query_rx: Some(mcp_query_rx),
             share_sessions: std::collections::HashMap::new(),
+            share_qr: None,
             share_query_tx,
             share_query_rx: Some(share_query_rx),
         };
@@ -1411,6 +1418,11 @@ impl App {
         self.image.as_ref()
     }
 
+    /// Active share QR overlay (for rendering).
+    pub fn share_qr(&self) -> Option<&crate::share::ShareQr> {
+        self.share_qr.as_ref()
+    }
+
     /// Aspect-fitted popup cell rect for the image overlay (window host).
     pub fn image_rect(&self) -> Option<Rect> {
         self.image_rect
@@ -1424,6 +1436,12 @@ impl App {
     /// Set the open image (self-test driver).
     pub fn set_image_for_test(&mut self, img: ImageView) {
         self.image = Some(img);
+    }
+
+    /// Set the share QR overlay (self-test driver).
+    #[cfg(test)]
+    pub fn set_share_qr_for_test(&mut self, qr: crate::share::ShareQr) {
+        self.share_qr = Some(qr);
     }
 
     /// Copy of the open image's pixels for upload. A copy (not a move) so the
@@ -1449,6 +1467,7 @@ impl App {
             || self.font_picker.is_some()
             || self.env_editor.is_some()
             || self.image.is_some()
+            || self.share_qr.is_some()
     }
 
     /// Kitty graphics for every visible pane of the current workspace,
@@ -2213,6 +2232,13 @@ impl App {
                 let out_tx = session.shared.out_tx.clone();
                 let link = session.link.clone();
                 let code = session.code.clone();
+                let qr = match crate::share::ShareQr::new(pane_id, &code, &link) {
+                    Ok(qr) => Some(qr),
+                    Err(e) => {
+                        log::warn!("share pane {pane_id}: QR overlay unavailable: {e}");
+                        None
+                    }
+                };
                 if let Some(p) = self.find_pane_mut(pane_id) {
                     p.set_share_out(Some(out_tx));
                 }
@@ -2221,6 +2247,7 @@ impl App {
                     session.ticket.len()
                 );
                 self.share_sessions.insert(pane_id, session);
+                self.share_qr = qr;
                 self.status = match crate::clipboard::copy(&link) {
                     Ok(()) => format!("sharing pane {pane_id} · code {code} · link copied"),
                     Err(e) => format!("sharing pane {pane_id} · code {code} · copy failed: {e}"),
@@ -2230,11 +2257,63 @@ impl App {
         }
     }
 
+    /// Reopen the QR overlay for the focused shared pane (or the only live
+    /// share session when focus moved away).
+    fn show_share_qr(&mut self) {
+        let focused = self.ws().focused;
+        let pane_id = if self.share_sessions.contains_key(&focused) {
+            Some(focused)
+        } else if self.share_sessions.len() == 1 {
+            self.share_sessions.keys().next().copied()
+        } else {
+            None
+        };
+        let Some(pane_id) = pane_id else {
+            self.status = if self.share_sessions.is_empty() {
+                "pane is not being shared".into()
+            } else {
+                "focus a shared pane to show its QR code".into()
+            };
+            return;
+        };
+        let Some(session) = self.share_sessions.get(&pane_id) else {
+            return;
+        };
+        match crate::share::ShareQr::new(pane_id, &session.code, &session.link) {
+            Ok(qr) => self.share_qr = Some(qr),
+            Err(e) => self.status = format!("share QR failed: {e}"),
+        }
+    }
+
+    /// Keys while the share QR modal is open: esc/q close, c re-copies the link.
+    fn handle_share_qr_key(&mut self, ev: KeyPress) {
+        match ev.key {
+            Key::Esc | Key::Char('q') => self.share_qr = None,
+            Key::Char('c') => {
+                let Some(qr) = self.share_qr.as_mut() else {
+                    return;
+                };
+                qr.notice = Some(match crate::clipboard::copy(&qr.link) {
+                    Ok(()) => "link copied to clipboard".into(),
+                    Err(e) => format!("copy failed: {e}"),
+                });
+            }
+            _ => {}
+        }
+    }
+
     /// Stop sharing `pane_id` (no-op with a status note when it is not shared).
     fn stop_sharing(&mut self, pane_id: usize) {
         match self.share_sessions.remove(&pane_id) {
             Some(mut session) => {
                 session.stop();
+                if self
+                    .share_qr
+                    .as_ref()
+                    .is_some_and(|qr| qr.pane_id == pane_id)
+                {
+                    self.share_qr = None;
+                }
                 if let Some(p) = self.find_pane_mut(pane_id) {
                     p.set_share_out(None);
                     p.share_status = None;
@@ -2316,6 +2395,14 @@ impl App {
                 changed = true;
                 log::info!("share pane {id} stopped (pane closed)");
             }
+        }
+        let qr_stale = self
+            .share_qr
+            .as_ref()
+            .is_some_and(|qr| !self.share_sessions.contains_key(&qr.pane_id));
+        if qr_stale {
+            self.share_qr = None;
+            changed = true;
         }
         let statuses: Vec<(usize, String)> = self
             .share_sessions
@@ -2466,6 +2553,10 @@ impl App {
                 }
                 return true;
             }
+            Mode::ShareQr => {
+                self.handle_share_qr_key(ev);
+                return true;
+            }
             Mode::Scrollback => {
                 self.handle_scrollback_key(ev);
                 return true;
@@ -2574,7 +2665,9 @@ impl App {
 
     /// The active overlay, most-modal first (State pattern).
     pub(crate) fn mode(&self) -> Mode {
-        if self.image.is_some() {
+        if self.share_qr.is_some() {
+            Mode::ShareQr
+        } else if self.image.is_some() {
             Mode::Image
         } else if self.scrollback.is_some() {
             Mode::Scrollback
@@ -4183,6 +4276,7 @@ impl App {
             Command::StopMcp => self.stop_mcp(),
             Command::ShareTerminal => self.share_focused(),
             Command::StopSharing => self.stop_sharing(self.ws().focused),
+            Command::ShowShareQr => self.show_share_qr(),
             Command::ZoomPane => self.zoom_pane(),
             Command::FocusNext => self.cycle(1),
             Command::FocusPrev => self.cycle(-1),
@@ -4518,6 +4612,10 @@ impl App {
         // Any button activity starts a fresh gesture: drop the motion
         // coalescing cache so the next move reports even at the same cell.
         self.last_mouse_cell = None;
+        // Modal share QR swallows clicks while open: no hidden pane focus.
+        if self.mode() == Mode::ShareQr {
+            return MouseClickOutcome::Menu;
+        }
         // The modal env editor owns all clicks: no hidden menu/pane focus.
         if self.mode() == Mode::EnvEditor {
             if pressed

@@ -21,6 +21,7 @@ use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointId};
 use iroh_tickets::endpoint::EndpointTicket;
+use qrcode::{Color as QrColor, EcLevel, QrCode};
 use termrs_share_proto::{ALPN, Frame, LEN_PREFIX, MAX_BODY, Mode, body_len};
 
 // File order (§7-module-map §3): §2 `ShareQuery`/`ShareReply` types → §4
@@ -41,6 +42,10 @@ const MAX_VIEWER_BODY: usize = 4 * 1024 * 1024;
 
 /// How long a peer may take to send its handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// White border around the QR matrix, in modules. Four is the QR spec's
+/// quiet zone and keeps phone cameras reliable against a dark popup border.
+const QR_QUIET_MODULES: usize = 4;
 
 /// Wrong codes allowed before the session locks itself against further
 /// guesses (a 6-character code has ~10^9 combinations; this keeps guessing
@@ -160,6 +165,82 @@ impl ShareSession {
                 // Server task already gone: the idempotent-stop race.
                 log::debug!("share: stop signal dropped (already stopped)");
             }
+    }
+}
+
+/// Modal QR state for a live share session. The link is encoded once when the
+/// overlay opens so drawing only walks a precomputed boolean matrix.
+#[derive(Debug, Clone)]
+pub struct ShareQr {
+    pub pane_id: usize,
+    pub code: String,
+    pub link: String,
+    /// Transient overlay footer note (e.g. "link copied").
+    pub notice: Option<String>,
+    modules: Vec<bool>,
+    side: usize,
+}
+
+impl ShareQr {
+    /// Encode `link` as a QR matrix, padded with a white quiet zone.
+    pub fn new(pane_id: usize, code: &str, link: &str) -> Result<Self, String> {
+        // Level L keeps the symbol as small as possible; the overlay is shown
+        // on a clean screen, not printed or damaged.
+        let qr = QrCode::with_error_correction_level(link.as_bytes(), EcLevel::L)
+            .map_err(|e| format!("QR encode failed: {e}"))?;
+        let width = qr.width();
+        let side = width
+            .checked_add(QR_QUIET_MODULES.saturating_mul(2))
+            .ok_or_else(|| "QR matrix too large".to_string())?;
+        let cells = side
+            .checked_mul(side)
+            .ok_or_else(|| "QR matrix too large".to_string())?;
+        let mut modules = vec![false; cells];
+        for (i, color) in qr.into_colors().into_iter().enumerate() {
+            if color != QrColor::Dark {
+                continue;
+            }
+            let x = i % width;
+            let y = i / width;
+            let idx = y
+                .saturating_add(QR_QUIET_MODULES)
+                .saturating_mul(side)
+                .saturating_add(x.saturating_add(QR_QUIET_MODULES));
+            if let Some(cell) = modules.get_mut(idx) {
+                *cell = true;
+            }
+        }
+        Ok(Self {
+            pane_id,
+            code: code.to_string(),
+            link: link.to_string(),
+            notice: None,
+            modules,
+            side,
+        })
+    }
+
+    /// Matrix width/height in modules, quiet zone included.
+    pub fn side(&self) -> usize {
+        self.side
+    }
+
+    /// Number of terminal rows the matrix needs (two module rows per cell via
+    /// the upper-half block glyph).
+    pub fn rows(&self) -> usize {
+        self.side.div_ceil(2)
+    }
+
+    /// Whether module `(x, y)` is dark. Out-of-bounds modules are light, which
+    /// supplies the empty lower half of the last row when `side` is odd.
+    pub fn is_dark(&self, x: usize, y: usize) -> bool {
+        if x >= self.side || y >= self.side {
+            return false;
+        }
+        self.modules
+            .get(y.saturating_mul(self.side).saturating_add(x))
+            .copied()
+            .unwrap_or(false)
     }
 }
 

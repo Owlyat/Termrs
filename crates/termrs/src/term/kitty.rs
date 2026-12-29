@@ -25,6 +25,7 @@
 //! reads are buffered, and any reply a program waits for (the kitty capability
 //! query) is returned for the caller to write back.
 
+use std::sync::{Weak, mpsc};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -239,6 +240,9 @@ pub struct KittyStore {
     placements: Vec<Placement>,
     /// Incomplete control string kept across `feed` calls.
     buffer: Vec<u8>,
+    /// Payload bytes of the unterminated sequence in `buffer` already searched
+    /// for its terminator, so each read only scans what is new.
+    scanned: usize,
     pub(crate) pending: Option<PendingTx>,
     /// Monotonic generation, bumped whenever any image changes.
     generation: u64,
@@ -260,12 +264,96 @@ pub struct KittyStore {
     discard_dcs: bool,
     /// Previous discard chunk ended on ESC (ST `ESC \` split across reads).
     discard_esc: bool,
+    /// Background decoder, started on first use. Without a waker (nothing to
+    /// redraw, as in tests) images are decoded inline instead.
+    decoder: Option<Decoder>,
+    waker: Option<crossbeam_channel::Sender<()>>,
+    /// Liveness handle per image still being decoded: dropping it (the image
+    /// was replaced or deleted) makes the worker skip the job.
+    decoding: HashMap<u32, Arc<()>>,
+}
+
+/// Turns an encoded payload into RGBA; `None` if it is corrupt.
+type DecodeFn = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
+
+struct Job {
+    id: u32,
+    generation: u64,
+    live: Weak<()>,
+    decode: DecodeFn,
+}
+
+struct Decoder {
+    jobs: mpsc::Sender<Job>,
+    done: mpsc::Receiver<(u32, u64, Option<Vec<u8>>)>,
+}
+
+impl Decoder {
+    /// Start a worker; it exits once the store (the job sender) is dropped.
+    fn spawn(wake: crossbeam_channel::Sender<()>) -> Option<Self> {
+        let (jobs, job_rx) = mpsc::channel::<Job>();
+        let (done_tx, done) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("image-decode".into())
+            .spawn(move || {
+                for job in job_rx {
+                    if job.live.upgrade().is_none() {
+                        continue;
+                    }
+                    let rgba = (job.decode)();
+                    if done_tx.send((job.id, job.generation, rgba)).is_err()
+                        || wake.send(()).is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| log::warn!("image decoder thread failed to start: {e}"))
+            .ok()?;
+        Some(Self { jobs, done })
+    }
 }
 
 impl KittyStore {
     /// Fresh, empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Decode encoded images on a background thread, pinging `wake` as each
+    /// one becomes drawable (see [`KittyStore::collect_decoded`]).
+    pub fn set_waker(&mut self, wake: crossbeam_channel::Sender<()>) {
+        self.waker = Some(wake);
+    }
+
+    /// Adopt finished background decodes, returning how many arrived.
+    pub fn collect_decoded(&mut self) -> usize {
+        let Some(decoder) = &self.decoder else {
+            return 0;
+        };
+        let done: Vec<_> = decoder.done.try_iter().collect();
+        let count = done.len();
+        for (id, generation, rgba) in done {
+            // The image may have been replaced or deleted meanwhile.
+            let Some(img) = self.images.get_mut(&id) else {
+                continue;
+            };
+            if img.generation != generation {
+                continue;
+            }
+            self.decoding.remove(&id);
+            match rgba {
+                Some(rgba) => img.rgba = Arc::new(rgba),
+                None => {
+                    self.remove_image(id);
+                    self.placements.retain(|p| p.image_id != id);
+                }
+            }
+        }
+        if count > 0 {
+            self.evict_to_budget();
+        }
+        count
     }
 
     // §4 `feed` entry — the reader calls this once per PTY chunk.
@@ -304,12 +392,16 @@ impl KittyStore {
             }
         }
         let mut data = std::mem::take(&mut self.buffer);
+        // Belongs to the sequence at the head of `data`, if any.
+        let mut scanned = std::mem::take(&mut self.scanned);
         data.extend_from_slice(bytes);
         let mut replies = Vec::new();
         let mut fed = 0usize; // data[..fed] already handed to the parser
         let mut i = 0usize;
         let mut complete = true;
         while i + 1 < data.len() {
+            // Only the carried-over sequence (at offset 0) can skip bytes.
+            let skip = if i == 0 { std::mem::take(&mut scanned) } else { 0 };
             let kind = graphics_start(&data[i..]);
             match kind {
                 Start::No => i += 1,
@@ -324,13 +416,14 @@ impl KittyStore {
                     // arrive, so settle the screen state before handling them.
                     self.sync_screen(parser.screen());
                     fed = i;
+                    let rest = &data[i + 2 + skip..];
                     let found = if matches!(kind, Start::Dcs) {
-                        find_dcs_end(&data[i + 2..]).map(|e| match e {
-                            DcsEnd::St(end, term) => (end, term, false),
-                            DcsEnd::Abort(end, term) => (end, term, true),
+                        find_dcs_end(rest).map(|e| match e {
+                            DcsEnd::St(end, term) => (skip + end, term, false),
+                            DcsEnd::Abort(end, term) => (skip + end, term, true),
                         })
                     } else {
-                        find_string_end(&data[i + 2..]).map(|(end, term)| (end, term, false))
+                        find_string_end(rest).map(|(end, term)| (skip + end, term, false))
                     };
                     match found {
                         Some((end, term, cancelled)) => {
@@ -351,6 +444,9 @@ impl KittyStore {
                         }
                         // Unterminated (split across reads): keep it.
                         None => {
+                            // Rescan the last byte: it may be the `ESC` of a
+                            // split `ESC \`.
+                            self.scanned = (data.len() - i - 2).saturating_sub(1);
                             complete = false;
                             break;
                         }
@@ -369,13 +465,19 @@ impl KittyStore {
         };
         parser.process(&data[fed..tail]);
         self.sync_screen(parser.screen());
-        self.buffer = data[tail..].to_vec();
+        // Reuse the allocation: copying the tail on every read is as quadratic
+        // as rescanning it.
+        data.drain(..tail);
+        if !data.is_empty() {
+            self.buffer = data;
+        }
         if self.buffer.len() > MAX_APC {
             if self.buffer.get(..2) == Some(&[0x1b, b'P'][..]) {
                 self.discard_dcs = true;
                 self.discard_esc = false;
             }
             self.buffer.clear();
+            self.scanned = 0;
         }
         replies
     }
@@ -552,6 +654,7 @@ impl KittyStore {
                 self.placements.clear();
                 self.full_cells.borrow_mut().clear();
                 self.virtual_crop.clear();
+                self.decoding.clear();
             }
             Some('p') | Some('P') => {
                 // Placement-id delete: optionally restricted to one image id.
@@ -655,7 +758,7 @@ impl KittyStore {
 
     /// Handle a complete DCS sixel body (`[P1;P2;P3]q<data>`).
     fn handle_dcs(&mut self, body: &[u8], cursor: (u16, u16), parser: &mut vt100::Parser) {
-        let Some(img) = crate::sixel::decode(body) else {
+        let Some((width, height)) = crate::sixel::dimensions(body) else {
             log::debug!(
                 "sixel: decode rejected {} bytes head={:?}",
                 body.len(),
@@ -663,12 +766,12 @@ impl KittyStore {
             );
             return;
         };
-        let (width, height, rgba) = (img.width, img.height, img.rgba);
-        if width == 0 || height == 0 {
+        let id = self.fresh_direct_id();
+        let body = body.to_vec();
+        let decode = move || crate::sixel::decode(&body).map(|img| img.rgba);
+        if !self.insert_encoded(id, width, height, Box::new(decode)) {
             return;
         }
-        let id = self.fresh_direct_id();
-        self.store_direct(id, width, height, rgba);
         let (row, col) = cursor;
         let (screen_rows, screen_cols) = parser.screen().size();
         if screen_rows == 0 || screen_cols == 0 {
@@ -750,15 +853,14 @@ impl KittyStore {
         let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
             return;
         };
-        let Some(rgba) = decode_bounded(&raw) else {
+        let Some((width, height)) = probe_dimensions(&raw) else {
             return;
         };
-        let (width, height) = (rgba.width(), rgba.height());
-        if width == 0 || height == 0 {
+        let id = self.fresh_direct_id();
+        let decode = move || decode_bounded(&raw).map(image::RgbaImage::into_raw);
+        if !self.insert_encoded(id, width, height, Box::new(decode)) {
             return;
         }
-        let id = self.fresh_direct_id();
-        self.store_direct(id, width, height, rgba.into_raw());
         let (row, col) = cursor;
         let (screen_rows, screen_cols) = parser.screen().size();
         if screen_rows == 0 || screen_cols == 0 {
@@ -887,9 +989,40 @@ impl KittyStore {
         0x8000_0000 | (self.next_direct & 0x7fff_ffff)
     }
 
-    /// Store an already-decoded image (no colour alias: iTerm2 has no
-    /// placeholders).
-    fn store_direct(&mut self, id: u32, width: u32, height: u32, rgba: Vec<u8>) {
+    /// Store an image whose pixels still have to be decoded. It can be placed
+    /// at once (the size is known) and is drawn when the pixels arrive. Returns
+    /// `false` if decoding inline failed, leaving nothing stored.
+    fn insert_encoded(&mut self, id: u32, width: u32, height: u32, decode: DecodeFn) -> bool {
+        if self.decoder.is_none() {
+            self.decoder = self.waker.clone().and_then(Decoder::spawn);
+        }
+        let Some(decoder) = &self.decoder else {
+            let Some(rgba) = decode() else {
+                return false;
+            };
+            self.insert_image(id, width, height, rgba);
+            return true;
+        };
+        let jobs = decoder.jobs.clone();
+        self.insert_image(id, width, height, Vec::new());
+        let live = Arc::new(());
+        let job = Job {
+            id,
+            generation: self.generation,
+            live: Arc::downgrade(&live),
+            decode,
+        };
+        self.decoding.insert(id, live);
+        if jobs.send(job).is_err() {
+            log::warn!("image decoder is gone, image {id} dropped");
+            self.remove_image(id);
+            return false;
+        }
+        true
+    }
+
+    /// Insert or replace an image, evicting the oldest beyond the limits.
+    fn insert_image(&mut self, id: u32, width: u32, height: u32, rgba: Vec<u8>) {
         self.generation = self.generation.wrapping_add(1);
         self.remove_image(id);
         self.order.push(id);
@@ -933,28 +1066,25 @@ impl KittyStore {
         let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data) else {
             return false;
         };
-        let Some((width, height, rgba)) = decode(&raw, control) else {
+        // Raw pixel formats are a plain copy; only PNG is worth a thread.
+        if control.format == Some(100) {
+            let Some((width, height)) = probe_dimensions(&raw) else {
+                return false;
+            };
+            let decode = move || decode_bounded(&raw).map(image::RgbaImage::into_raw);
+            if !self.insert_encoded(id, width, height, Box::new(decode)) {
+                return false;
+            }
+        } else {
+            let Some((width, height, rgba)) = decode(&raw, control) else {
+                return false;
+            };
+            self.insert_image(id, width, height, rgba);
+        }
+        self.color.insert(low24(id), id);
+        let Some(&Image { width, height, .. }) = self.images.get(&id) else {
             return false;
         };
-        self.generation = self.generation.wrapping_add(1);
-        self.color.remove(&low24(id));
-        self.remove_image(id);
-        self.color.insert(low24(id), id);
-        self.order.push(id);
-        self.images.insert(
-            id,
-            Image {
-                width,
-                height,
-                rgba: Arc::new(rgba),
-                generation: self.generation,
-            },
-        );
-        while self.order.len() > MAX_IMAGES {
-            let old = self.order.remove(0);
-            self.remove_image(old);
-        }
-        self.evict_to_budget();
         log::info!(
             "kitty: image {id} {width}x{height} (f{}) stored ({} retained)",
             control.format.unwrap_or(32),
@@ -970,6 +1100,7 @@ impl KittyStore {
         self.order.retain(|&x| x != id);
         self.full_cells.borrow_mut().retain(|(image, _), _| *image != id);
         self.virtual_crop.remove(&id);
+        self.decoding.remove(&id);
     }
 
     /// Record a direct placement at `cursor`, returning its cell size so the
@@ -1086,7 +1217,7 @@ impl KittyStore {
             let Some(&id) = self.color.get(&color) else {
                 continue;
             };
-            let Some(img) = self.images.get(&id) else {
+            let Some(img) = self.images.get(&id).filter(|i| !i.rgba.is_empty()) else {
                 continue;
             };
             let Some(observed) = cell_bounds(&cells) else {
@@ -1165,7 +1296,7 @@ impl KittyStore {
             if p.col >= screen_cols || p.row >= screen_rows {
                 continue;
             }
-            let Some(img) = self.images.get(&p.image_id) else {
+            let Some(img) = self.images.get(&p.image_id).filter(|i| !i.rgba.is_empty()) else {
                 continue;
             };
             let (cols, rows) = placement_cells(p.cols, p.rows, img.width, img.height, cell_px);
@@ -1300,6 +1431,19 @@ pub(crate) fn pixel_count(w: u32, h: u32) -> Option<usize> {
 /// transmissions. The header is checked before any pixel buffer is allocated,
 /// so a tiny file declaring a huge canvas is refused instead of expanded.
 pub(crate) fn decode_bounded(raw: &[u8]) -> Option<image::RgbaImage> {
+    let img = bounded_reader(raw)?.decode().ok()?.to_rgba8();
+    pixel_count(img.width(), img.height())?;
+    Some(img)
+}
+
+/// Size from the image header alone, within the same limits.
+fn probe_dimensions(raw: &[u8]) -> Option<(u32, u32)> {
+    let (width, height) = bounded_reader(raw)?.into_dimensions().ok()?;
+    pixel_count(width, height)?;
+    Some((width, height))
+}
+
+fn bounded_reader(raw: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(raw))
         .with_guessed_format()
         .ok()?;
@@ -1308,9 +1452,7 @@ pub(crate) fn decode_bounded(raw: &[u8]) -> Option<image::RgbaImage> {
     limits.max_image_height = Some(MAX_DIM);
     limits.max_alloc = Some(MAX_PIXELS * 4 * 2);
     reader.limits(limits);
-    let img = reader.decode().ok()?.to_rgba8();
-    pixel_count(img.width(), img.height())?;
-    Some(img)
+    Some(reader)
 }
 
 /// Source dimensions from a control string, both present and non-zero.

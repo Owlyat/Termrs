@@ -15,7 +15,7 @@ const MAX_REGS: u32 = 1024;
 /// Total painted sixel columns per image (bounds hostile repaint loops).
 const MAX_COLUMN_WORK: u64 = 4_000_000;
 
-/// A decoded sixel image ready for `KittyStore::store_direct`.
+/// A decoded sixel image ready for `KittyStore`.
 pub struct SixelImage {
     pub width: u32,
     pub height: u32,
@@ -47,6 +47,61 @@ pub fn classify_rest(rest: &[u8]) -> Prefix {
         return Prefix::No;
     }
     if saw <= 32 { Prefix::Maybe } else { Prefix::No }
+}
+
+/// The size [`decode`] will produce, without painting: the declared raster
+/// size, else the extent of the painted columns and bands.
+pub fn dimensions(body: &[u8]) -> Option<(u32, u32)> {
+    let q = body.iter().position(|&b| b == b'q')?;
+    let data = &body[q.saturating_add(1)..];
+    let mut declared = None;
+    let (mut x, mut line, mut width, mut height) = (0u32, 0u32, 0u32, 0u32);
+    let mut i = 0usize;
+    while let Some(&b) = data.get(i) {
+        i += 1;
+        let run = match b {
+            b'"' => {
+                let mut vals = [0u32; 4];
+                for (n, slot) in vals.iter_mut().enumerate() {
+                    if n > 0 {
+                        if data.get(i) != Some(&b';') {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    *slot = parse_number(data, &mut i);
+                }
+                if vals[2] > 0 && vals[3] > 0 {
+                    declared = Some((vals[2], vals[3]));
+                }
+                0
+            }
+            b'!' => {
+                let repeat = parse_number(data, &mut i).max(1);
+                i += 1;
+                repeat
+            }
+            b'$' => {
+                x = 0;
+                0
+            }
+            b'-' => {
+                x = 0;
+                line = line.saturating_add(6);
+                0
+            }
+            b'?'..=b'~' => 1,
+            _ => 0,
+        };
+        if run > 0 {
+            x = x.saturating_add(run);
+            width = width.max(x);
+            height = height.max(line.saturating_add(6));
+        }
+    }
+    let (width, height) = declared.unwrap_or((width, height));
+    pixel_count(width, height)?;
+    Some((width, height))
 }
 
 /// Decode a complete sixel DCS body (everything between `ESC P` and `ST`).

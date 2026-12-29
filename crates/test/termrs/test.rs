@@ -1626,6 +1626,40 @@ mod app_tests {
             rt.shutdown_background();
         }
 
+        /// The share QR modal owns keys and closes on esc/q.
+        #[test]
+        fn share_qr_modal_closes_on_escape() {
+            let _guard = crate::pty::lock_pty_tests();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (wake, _rx) = crossbeam_channel::unbounded::<()>();
+            let layout = unique_temp_path("share-qr-modal");
+            let mut app = App::new(
+                Config::default(),
+                Some(layout.clone()),
+                rt.handle(),
+                &wake,
+                None,
+                None,
+                false,
+            )
+            .expect("app boots");
+            let qr = crate::share::ShareQr::new(1, "AB12", "https://example.test/#code=AB12")
+                .expect("qr encodes");
+            app.set_share_qr_for_test(qr);
+            assert_eq!(app.mode(), Mode::ShareQr);
+            app.handle_key(key(Key::Esc, Mods::empty()));
+            assert_eq!(app.mode(), Mode::Normal);
+            assert!(app.share_qr().is_none());
+            for w in &mut app.workspaces {
+                w.kill_all();
+            }
+            let _ = std::fs::remove_file(&layout);
+            rt.shutdown_background();
+        }
+
         /// The palette must offer the terminal-sharing commands (regression: they
         /// were added to `Command::ALL` and must be reachable via ctrl+p).
         #[test]
@@ -1639,6 +1673,10 @@ mod app_tests {
             assert!(
                 labels.iter().any(|l| l.contains("Stop sharing")),
                 "palette missing Stop sharing: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|l| l.contains("Show share QR code")),
+                "palette missing Show share QR code: {labels:?}"
             );
             // Fuzzy search for "share" finds it.
             for c in "share".chars() {
@@ -7146,6 +7184,39 @@ mod share_tests {
             assert_eq!(build_link("", "TICKET", "AB12"), "TICKET");
         }
 
+        #[test]
+        fn qr_matrix_has_quiet_zone_and_finder_pattern() {
+            let qr = ShareQr::new(7, "AB12", "https://example.test/#ticket=t&code=AB12")
+                .expect("link encodes");
+            assert_eq!(qr.pane_id, 7);
+            assert_eq!(qr.code, "AB12");
+            assert_eq!(qr.side() % 2, 1, "QR symbols have odd width");
+            assert_eq!(qr.rows(), qr.side().div_ceil(2));
+            // Four-module quiet zone on every side.
+            for i in 0..qr.side() {
+                assert!(!qr.is_dark(i, 0));
+                assert!(!qr.is_dark(i, 3));
+                assert!(!qr.is_dark(0, i));
+                assert!(!qr.is_dark(3, i));
+                assert!(!qr.is_dark(i, qr.side() - 1));
+                assert!(!qr.is_dark(qr.side() - 1, i));
+            }
+            // Top-left finder pattern starts right after the quiet zone:
+            // dark corner, light inner ring, dark centre.
+            assert!(qr.is_dark(4, 4));
+            assert!(!qr.is_dark(5, 5));
+            assert!(qr.is_dark(7, 7));
+            // Out-of-bounds reads are light (odd-width final half-row padding).
+            assert!(!qr.is_dark(qr.side(), 0));
+            assert!(!qr.is_dark(0, qr.side()));
+        }
+
+        #[test]
+        fn qr_rejects_oversized_link() {
+            let long = "x".repeat(5000);
+            assert!(ShareQr::new(1, "C", &long).is_err());
+        }
+
         /// The session code is compared exactly (not by prefix) and without an
         /// early exit on the first differing byte.
         #[test]
@@ -7811,6 +7882,71 @@ mod kitty_tests {
             store.feed(a, &mut parser);
             store.feed(b, &mut parser);
             assert_eq!(store.len(), 1);
+        }
+
+        /// A large image arriving in many small reads is scanned once, not once
+        /// per read, and an ST split between two reads still terminates it.
+        #[test]
+        fn large_split_sequence_is_scanned_once() {
+            let mut store = KittyStore::new();
+            let mut parser = vt100::Parser::new(6, 20, 0);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(tiny_png());
+            // Trailing bytes after IEND are ignored by the decoder but still
+            // have to travel through `feed`.
+            let mut png = tiny_png();
+            png.resize(3 * 1024 * 1024, 0);
+            let big = base64::engine::general_purpose::STANDARD.encode(&png);
+            for payload in [b64, big] {
+                let seq = format!("\x1b]1337;File=inline=1:{payload}\x1b\\").into_bytes();
+                let (body, last) = seq.split_at(seq.len() - 1);
+                let started = std::time::Instant::now();
+                for chunk in body.chunks(1024) {
+                    store.feed(chunk, &mut parser);
+                }
+                store.feed(last, &mut parser);
+                eprintln!("fed {} bytes in {:?}", seq.len(), started.elapsed());
+            }
+            assert_eq!(store.len(), 2);
+        }
+
+        /// With a waker, pixels are decoded off-thread: the image is placed at
+        /// once, drawn when they arrive, and dropped if they turn out corrupt.
+        #[test]
+        fn encoded_images_decode_in_the_background() {
+            let (wake, woken) = crossbeam_channel::unbounded();
+            let mut store = KittyStore::new();
+            store.set_waker(wake);
+            let mut parser = vt100::Parser::new(6, 20, 0);
+            let wait = || woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let draw = |store: &KittyStore, parser: &vt100::Parser| {
+                store.graphics(parser.screen(), 1, (0, 0, 20, 6), (10, 20)).len()
+            };
+
+            store.feed(&iterm2_seq("width=2;height=1", &tiny_png()), &mut parser);
+            assert_eq!(draw(&store, &parser), 0, "not drawn before collection");
+            wait();
+            assert_eq!(store.collect_decoded(), 1);
+            assert_eq!(draw(&store, &parser), 1);
+
+            // Valid header, truncated pixel data.
+            let png = png_sized(64, 64);
+            store.feed(&iterm2_seq("width=2", &png[..45]), &mut parser);
+            wait();
+            store.collect_decoded();
+            assert_eq!(store.len(), 1, "corrupt image is removed");
+        }
+
+        /// The size-only sixel scan agrees with the full decoder.
+        #[test]
+        fn sixel_dimensions_match_decode() {
+            for body in ["q#0;2;0;0;0~~-!5~$??", "q\"1;1;7;9~", "0;1q#1!3@-@"] {
+                let img = crate::sixel::decode(body.as_bytes()).unwrap();
+                assert_eq!(
+                    crate::sixel::dimensions(body.as_bytes()),
+                    Some((img.width, img.height)),
+                    "{body}"
+                );
+            }
         }
 
         /// A non-image OSC (e.g. a window title) is left for the parser and stored

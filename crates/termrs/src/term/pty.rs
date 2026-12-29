@@ -357,6 +357,7 @@ impl Pane {
         // Bounded so a runaway child cannot grow memory without limit; the
         // blocking reader simply waits when the UI falls behind.
         let (tx, rx) = bounded::<Chunk>(128);
+        let image_wake = wake.clone();
         let wake = wake.clone();
         // Cleared when the pane is dropped, so a reader parked on a closed PTY
         // (EOF reads as `Ok(0)` / `EIO`, never a send failure) can exit.
@@ -452,7 +453,11 @@ impl Pane {
             mcp_status: None,
             share_status: None,
             share_out: None,
-            kitty: crate::kitty::KittyStore::new(),
+            kitty: {
+                let mut store = crate::kitty::KittyStore::new();
+                store.set_waker(image_wake);
+                store
+            },
             alive,
         })
     }
@@ -460,7 +465,8 @@ impl Pane {
     /// Drain reader channel into vt100 parser; poll child exit.
     /// Returns bytes consumed (for workspace activity tracking).
     pub fn poll(&mut self) -> usize {
-        let mut n = 0;
+        // A finished image decode counts as activity so the pane redraws.
+        let mut n = self.kitty.collect_decoded();
         while let Ok(chunk) = self.rx.try_recv() {
             n += chunk.raw.len();
             // Query order matters: the status reply (`ESC[0n`) must go last,
