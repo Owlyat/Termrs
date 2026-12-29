@@ -506,11 +506,6 @@ impl KittyStore {
         parser: &mut vt100::Parser,
         replies: &mut Vec<u8>,
     ) {
-        log::debug!(
-            "kitty: apc {} bytes head={:?}",
-            body.len(),
-            String::from_utf8_lossy(&body[..body.len().min(48)])
-        );
         if body.first() != Some(&b'G') {
             return;
         }

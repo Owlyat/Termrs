@@ -1159,9 +1159,9 @@ impl App {
         if let Some(command) = initial_command {
             let focused = app.ws().focused;
             if let Some(pane) = app.ws_mut().pane_mut(focused) {
-                log::info!("initial command: {} bytes", command.len());
-                pane.write(command.as_bytes());
-                pane.write(b"\n");
+                // Enter is CR; cmd.exe never submits a line ended by LF.
+                pane.write(command.trim_end_matches(['\r', '\n']).as_bytes());
+                pane.write(b"\r");
             }
         }
         // Baseline mtime so hot-reload only fires on later changes.
@@ -2634,7 +2634,6 @@ impl App {
             .find(|m| keys::matches_any(&ev, &m.keys))
             .map(|m| (m.send.clone(), m.enter))
         {
-            log::debug!("macro sends {} bytes (enter={enter})", send.len());
             let ws = self.ws_mut();
             if let Some(p) = ws.pane_mut(ws.focused) {
                 p.write(send.as_bytes());
@@ -2987,7 +2986,6 @@ impl App {
             }
         });
         self.cheat_rx = Some(rx);
-        log::info!("cheat.sh import: {topic}");
         self.status = format!("cheat.sh: fetching {topic}...");
     }
 
@@ -3186,7 +3184,6 @@ impl App {
             }
         });
         self.ai_rx = Some(rx);
-        log::info!("AI question: {} bytes", question.len());
         self.status = "AI: thinking... (may probe installed tools)".into();
     }
 
@@ -3204,7 +3201,6 @@ impl App {
         match result {
             Ok(cmd) => {
                 self.status = format!("AI: {cmd}  (press enter to run)");
-                log::info!("AI suggested: {cmd}");
                 let ws = self.ws_mut();
                 if let Some(p) = ws.pane_mut(ws.focused) {
                     p.write(cmd.as_bytes());
@@ -4109,7 +4105,6 @@ impl App {
         {
             log::warn!("command db mark_used: {e}");
         }
-        log::info!("command run: {} bytes", text.len());
         self.run_in_pane(&text);
         self.status = format!("run: {text}");
     }

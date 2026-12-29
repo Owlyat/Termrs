@@ -336,13 +336,9 @@ fn run_raw_inner(
         let err = String::from_utf8_lossy(&stderr);
         // Strip ANSI (llama-cli prints a coloured banner) before reporting.
         let plain_out = crate::ansi::strip_ansi_markers(&out).0;
-        // Log the full response: with small local models the CLI often exits
-        // non-zero while the reason sits on stdout, not stderr.
-        log::warn!(
-            "ai run failed: exit {code} [{line}]\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            truncate(plain_out.trim(), 2000),
-            truncate(err.trim(), 2000)
-        );
+        // The response can echo the question, so only the status is logged;
+        // the returned error carries the output to the status line.
+        log::warn!("ai run failed: exit {code} [{line}]");
         return Err(format!(
             "AI command failed (exit {code}) [{line}]\n--- response (stdout) ---\n{}\n--- error (stderr) ---\n{}",
             truncate(plain_out.trim(), 800),
@@ -354,7 +350,6 @@ fn run_raw_inner(
     // Also drop the chat CLI's `> <prompt>` echo: it repeats the prompt's
     // JSON examples and would otherwise be parsed as the model's reply.
     let plain = strip_cli_noise(&crate::ansi::strip_ansi_markers(&answer).0);
-    log::debug!("ai reply ({} chars): {}", plain.len(), truncate(plain.trim(), 1000));
     Ok(plain)
 }
 
