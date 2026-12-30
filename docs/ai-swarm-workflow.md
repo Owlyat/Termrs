@@ -48,9 +48,9 @@ before merge.
 ## Verification gates
 
 ```text
-cargo check -p termrs --tests
-cargo clippy -p termrs --tests
-cargo test -p termrs --release <affected-suite>   # when linker permits
+cargo check -p termrs-term --tests
+cargo clippy -p termrs-term --tests
+cargo test -p termrs-term --release <affected-suite>   # when linker permits
 python scripts/perf_harness.py --binary target/release/termrs.exe --json perf.json
 ```
 

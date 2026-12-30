@@ -7639,7 +7639,7 @@ mod share_tests {
 
         /// Real iroh round-trip: a client dials the ticket, gets the snapshot and
         /// its input reaches the host. Needs network (n0 relays); run with
-        /// `cargo test -p termrs end_to_end_share -- --ignored --nocapture`.
+        /// `cargo test -p termrs-term end_to_end_share -- --ignored --nocapture`.
         #[test]
         #[ignore = "requires network (n0 relays)"]
         fn end_to_end_share() {
@@ -7732,7 +7732,7 @@ mod share_tests {
 
         /// Diagnostic: dial a live share ticket and report what the host sends.
         /// Run with:
-        /// `TERMRS_TICKET=<ticket> TERMRS_CODE=<code> cargo test -p termrs dial_shared_ticket -- --ignored --nocapture`
+        /// `TERMRS_TICKET=<ticket> TERMRS_CODE=<code> cargo test -p termrs-term dial_shared_ticket -- --ignored --nocapture`
         #[test]
         #[ignore = "diagnostic; needs a live host and its ticket"]
         fn dial_shared_ticket() {

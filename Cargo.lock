@@ -6138,8 +6138,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "termrs"
+name = "termrs-share-proto"
 version = "0.1.0"
+
+[[package]]
+name = "termrs-share-web"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "console_error_panic_hook",
+ "getrandom 0.4.3",
+ "iroh",
+ "iroh-tickets",
+ "js-sys",
+ "termrs-share-proto",
+ "tokio",
+ "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "termrs-term"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "async-trait",
@@ -6183,27 +6204,6 @@ dependencies = [
  "vt100",
  "windows-sys 0.61.2",
  "winit",
-]
-
-[[package]]
-name = "termrs-share-proto"
-version = "0.1.0"
-
-[[package]]
-name = "termrs-share-web"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "console_error_panic_hook",
- "getrandom 0.4.3",
- "iroh",
- "iroh-tickets",
- "js-sys",
- "termrs-share-proto",
- "tokio",
- "tracing",
- "wasm-bindgen",
- "wasm-bindgen-futures",
 ]
 
 [[package]]

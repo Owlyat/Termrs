@@ -9,9 +9,26 @@ members = [
 resolver = "2"
 
 [package]
-name = "termrs"
-version = "0.1.0"
+name = "termrs-term"
+version = "0.2.0"
 edition = "2024"
+license = "MIT"
+description = "Split-pane terminal emulator with its own window, MCP control and P2P sharing"
+repository = "https://github.com/Owlyat/Termrs"
+readme = "README.md"
+keywords = ["terminal", "emulator", "tui", "multiplexer", "mcp"]
+categories = ["command-line-utilities"]
+include = [
+    "/crates/termrs/src",
+    "/crates/test/termrs",
+    "/tests",
+    "/build.rs",
+    "/termrs.svg",
+    "/termrs.png",
+    "/README.md",
+    "/LICENSE",
+    "/vendor/conpty/README.md",
+]
 
 [[bin]]
 name = "termrs"
@@ -64,7 +81,7 @@ iroh-tickets = "1"
 # QR overlay for share links (terminal half-block rendering, no image stack).
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rand = "0.10"
-termrs-share-proto = { path = "crates/termrs-share-proto" }
+termrs-share-proto = { path = "crates/termrs-share-proto", version = "0.1.0" }
 
 # Vendored to drop PSUEDOCONSOLE_INHERIT_CURSOR from CreatePseudoConsole:
 # upstream's flag makes every new ConPTY inherit the previous console's input

@@ -1,10 +1,10 @@
 # Termrs
 ![Termrs](./termrs.png)
 
-Termrs is a split-pane terminal emulator written in Rust. It opens its own
-native window (no external terminal needed), renders with
-[`ratatui`](https://github.com/ratatui/ratatui) on top of `winit` + `wgpu`, and
-emulates each pane with `vt100`.
+Termrs is a split-pane terminal emulator in its own window, with per-pane MCP
+control and P2P sharing. It is written in Rust, needs no external terminal,
+renders with [`ratatui`](https://github.com/ratatui/ratatui) on top of `winit`
++ `wgpu`, and emulates each pane with `vt100`.
 
 > Termrs is under active development. Windows is the tested platform today;
 > Linux/macOS support exists but is less battle-tested.
@@ -14,8 +14,8 @@ emulates each pane with `vt100`.
 - **Panes and workspaces** — split horizontally/vertically, zoom a pane, and
   keep several workspaces (tabs) with their own layouts. The layout is saved
   and restored on the next run.
-- **Helix-style navigation and motions** — directional pane focus, resizing,
-  and workspace switching from the keyboard.
+- **Keyboard navigation** — Helix-style motions for directional pane focus,
+  resizing, and workspace switching.
 - **Scrollback and select mode** — browse and yank previous output.
 - **Image preview** — Kitty and iTerm2 inline image protocols, so tools such
   as `yazi` can show previews inside a pane.
@@ -25,9 +25,8 @@ emulates each pane with `vt100`.
   `sgpt`, …) for a command; the answer is typed into the pane for you to
   confirm, never executed silently.
 - **Environment variable editor** — palette "Environment variables" opens a
-  vim-style editor (Normal/Insert, `j/k/h/l`, `i/a/A/I`, `x`, `dd`, `n`, `r`)
-  for a per-user overlay (`env.toml`) applied to new panes on Windows, macOS
-  and Linux.
+  vim-style editor for a per-user overlay (`env.toml`) applied to new panes on
+  Windows, macOS and Linux.
 - **MCP server (per pane)** — expose one pane to an MCP client so an AI agent
   can run commands, press keys, click, read the screen, and take screenshots.
   Useful for TUI debugging.
@@ -44,7 +43,15 @@ emulates each pane with `vt100`.
 - A GPU/window stack supported by `wgpu` (Vulkan, Metal, DX12, or GL).
 - Windows: build tools for the MSVC target.
 
-## Build and run
+## Install
+
+```sh
+cargo install termrs-term --locked
+```
+
+This installs the `termrs` command.
+
+## Build from source
 
 ```sh
 # Build the terminal and all companion tools
@@ -225,7 +232,9 @@ link.
 
 ## Companion tools
 
-The workspace ships three small CLI utilities meant to be typed into a pane:
+The repository also has three small CLI utilities meant to be typed into a
+pane. `cargo install termrs-term` does not include them; build them from a
+clone.
 
 - **`kalk`** — stdin/args calculator with shell-style booleans
   (`kalk "1 + 1 * 2"`, `echo 1+1 | kalk`).

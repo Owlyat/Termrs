@@ -2,5 +2,8 @@
 name = "termrs-share-proto"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "Wire protocol for termrs terminal sharing"
+repository = "https://github.com/Owlyat/Termrs"
 
 [dependencies]
