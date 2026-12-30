@@ -3558,6 +3558,20 @@ mod config_tests {
         }
 
         #[test]
+        fn startup_parses_with_defaults_and_appends_to_default_config() {
+            let text = format!(
+                "{}\n[[startup]]\ncommand = \"ls\"\n",
+                Config::default_toml()
+            );
+            let cfg = Config::parse_with_source(&text, None).expect("parse");
+            assert_eq!(cfg.startup.len(), 1);
+            assert_eq!(cfg.startup[0].workspace, "");
+            assert_eq!(cfg.startup[0].pane, 1);
+            assert_eq!(cfg.startup[0].command, "ls");
+            assert!(cfg.startup[0].enter);
+        }
+
+        #[test]
         fn theme_and_macros_parse() {
             let cfg: Config = toml::from_str(
                 "[theme]\nforeground = \"#6d7655\"\nbackground = \"#1f1f1f\"\ncursor = \"#c3cea0\"\naccent = \"#c3cea0\"\n\

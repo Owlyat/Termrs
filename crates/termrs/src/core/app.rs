@@ -1158,6 +1158,11 @@ impl App {
             share_query_rx: Some(share_query_rx),
         };
         app.ws_mut().mark_seen();
+        // `--server` and `--fast` are isolated sessions without the user's
+        // workspaces, so `[[startup]]` does not apply to them.
+        if !(server_mode || fast) {
+            app.run_startup_commands();
+        }
         // A command supplied on the command line (desktop "Terminal=true"
         // entries, exo-open --launch TerminalEmulator) is typed into the
         // freshly spawned shell, exactly as if the user had typed it.
@@ -1176,6 +1181,40 @@ impl App {
             app.layout_path.display()
         );
         Ok(app)
+    }
+
+    /// Type each `[[startup]]` command into its pane. An entry naming a
+    /// workspace or pane that does not exist is reported and skipped.
+    fn run_startup_commands(&mut self) {
+        for entry in &self.config.startup {
+            let command = entry.command.trim_end_matches(['\r', '\n']);
+            if command.is_empty() {
+                continue;
+            }
+            let ws = if entry.workspace.is_empty() {
+                self.workspaces.first_mut()
+            } else {
+                self.workspaces.iter_mut().find(|w| w.name == entry.workspace)
+            };
+            let pane = ws.and_then(|w| {
+                let id = *w.leaf_ids().get(entry.pane.checked_sub(1)?)?;
+                w.pane_mut(id)
+            });
+            let Some(pane) = pane else {
+                let msg = format!(
+                    "startup: no pane {} in workspace {:?}",
+                    entry.pane, entry.workspace
+                );
+                log::warn!("{msg}");
+                self.status = msg;
+                continue;
+            };
+            pane.write(command.as_bytes());
+            if entry.enter {
+                // Enter is CR; cmd.exe never submits a line ended by LF.
+                pane.write(b"\r");
+            }
+        }
     }
 
     /// Answer each new shell's first cursor query. ConPTY holds a shell back

@@ -125,6 +125,19 @@ The config is TOML. Important sections:
   `slide`, `evolve`, `rainbow`, `metalheart` (Y2K chrome ASCII) or `none`. `border = false` drops the border glow.
 - `[mouse]`, `[pane]` — mouse and pane tuning.
 - `[[macros]]` — typed-text macros.
+- `[[startup]]` — commands typed into chosen panes at startup.
+
+```toml
+[[startup]]
+workspace = "main"    # workspace name; omit for the first one
+pane = 2              # counted from 1, left/top first; omit for 1
+command = "cargo watch -x check"
+enter = true          # false leaves the command at the prompt
+```
+
+The workspace and pane must already exist in the saved layout (use **Save
+layout**); otherwise the entry is skipped with a status message. `[[startup]]`
+is ignored with `--fast` and `--server`.
 
 Paths: `layout.toml`, `commands.db`, and `termrs.log` live next to the config
 unless overridden.

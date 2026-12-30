@@ -250,6 +250,27 @@ pub struct Macro {
     pub enter: bool,
 }
 
+/// A command typed into one pane at startup (`[[startup]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Startup {
+    /// Workspace name. Empty = the first workspace.
+    #[serde(default)]
+    pub workspace: String,
+    /// Pane number within the workspace, counted from 1 (left/top first).
+    #[serde(default = "first_pane")]
+    pub pane: usize,
+    /// Command line typed into the pane's shell.
+    #[serde(default)]
+    pub command: String,
+    /// Whether to press Enter after the command.
+    #[serde(default = "default_true")]
+    pub enter: bool,
+}
+
+fn first_pane() -> usize {
+    1
+}
+
 /// Which transition a queued effect belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FxKind {
@@ -805,6 +826,10 @@ pub struct Config {
     /// Typed-text macros (`[[macros]]`).
     #[serde(default)]
     pub macros: Vec<Macro>,
+    /// Commands run at startup (`[[startup]]`). Skipped when empty so that
+    /// adding a `[[startup]]` table to a generated config stays valid TOML.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup: Vec<Startup>,
     #[serde(default)]
     pub mouse: Mouse,
     #[serde(default)]
@@ -828,6 +853,7 @@ impl Config {
             fx: FxConfig::default(),
             keys: Keys::default(),
             macros: Vec::new(),
+            startup: Vec::new(),
             mouse: Mouse::default(),
             share: Share::default(),
             pane: Pane::default(),
@@ -1015,6 +1041,7 @@ impl Config {
             fx: FxConfig::default(),
             keys: Keys::default(),
             macros: Vec::new(),
+            startup: Vec::new(),
             mouse: Mouse::default(),
             share: Share::default(),
             pane: Pane::default(),
