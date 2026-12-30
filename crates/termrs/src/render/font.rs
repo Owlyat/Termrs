@@ -54,15 +54,17 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
     let primary = if configured.trim().is_empty() {
         let mut found = None;
         for path in candidates() {
-            if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(mut bytes) = std::fs::read(&path) {
+                disable_ligatures(&mut bytes);
                 found = Some(leak_cached(bytes));
                 break;
             }
         }
         found.ok_or("no monospace font found; set `font = \"<path to .ttf>\"` in [general]")?
     } else {
-        let bytes = std::fs::read(configured)
+        let mut bytes = std::fs::read(configured)
             .map_err(|e| format!("cannot read font {configured:?}: {e}"))?;
+        disable_ligatures(&mut bytes);
         leak_cached(bytes)
     };
 
@@ -77,6 +79,7 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
         // last so common text never touches their advances.
         for (mut bytes, ratio) in collect_auto_fallbacks_with_metrics(&fallback_candidates()) {
             normalize_fallback_metrics_with(primary_ratio, ratio, &mut bytes);
+            disable_ligatures(&mut bytes);
             set.push(leak_cached(bytes));
         }
     } else {
@@ -85,6 +88,7 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
                 Ok(mut bytes) => {
                     let ratio = advance_ratio(&bytes);
                     normalize_fallback_metrics_with(primary_ratio, ratio, &mut bytes);
+                    disable_ligatures(&mut bytes);
                     set.push(leak_cached(bytes));
                 }
                 Err(e) => eprintln!("termrs: cannot read fallback font {f:?}: {e}"),
@@ -95,6 +99,47 @@ pub fn load_set(configured: &str, fallbacks: &[String]) -> Result<FontSet, Strin
         primary,
         fallbacks: set,
     })
+}
+
+/// Switch off the font's ligature features (`calt`, `clig`, `dlig`, `liga`).
+///
+/// `ratatui-wgpu` shapes with the default features and rasterizes each glyph
+/// into its own cell's box. A programming ligature (`||`, `>>`, `&&`) draws
+/// back over the previous cell, so that part is clipped and the first
+/// character seems to vanish. Each such feature is left with no lookups, which
+/// keeps the table's size and tag order intact.
+pub(crate) fn disable_ligatures(bytes: &mut [u8]) {
+    let Some(dir) = sfnt_directory(bytes) else {
+        return;
+    };
+    let Some((gsub, _)) = find_table(bytes, dir, b"GSUB") else {
+        return;
+    };
+    let read_u16 = |b: &[u8], at: usize| {
+        b.get(at..at.saturating_add(2))
+            .map(|v| usize::from(u16::from_be_bytes([v[0], v[1]])))
+    };
+    // GSUB header: version (4), script list (2), feature list offset (2).
+    let Some(list) = read_u16(bytes, gsub + 6).map(|o| gsub + o) else {
+        return;
+    };
+    for i in 0..read_u16(bytes, list).unwrap_or(0) {
+        // Feature record: tag (4), offset from the feature list (2).
+        let record = list + 2 + i * 6;
+        if !matches!(
+            bytes.get(record..record + 4),
+            Some(b"calt" | b"clig" | b"dlig" | b"liga")
+        ) {
+            continue;
+        }
+        let Some(feature) = read_u16(bytes, record + 4).map(|o| list + o) else {
+            continue;
+        };
+        // Feature table: params offset (2), lookup count (2).
+        if let Some(count) = bytes.get_mut(feature + 2..feature + 4) {
+            count.fill(0);
+        }
+    }
 }
 
 /// Widen a fallback's line metrics so it cannot shrink the terminal cell.

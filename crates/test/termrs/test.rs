@@ -5017,6 +5017,31 @@ mod font_tests {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
+    #[test]
+    fn ligature_features_lose_their_lookups() {
+        // One-table sfnt: GSUB with a `calt` and a `ccmp` feature, one lookup each.
+        let mut font = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        font.extend_from_slice(b"GSUB");
+        font.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 28, 0, 0, 0, 36]);
+        font.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 10, 0, 0]);
+        font.extend_from_slice(&[0, 2]);
+        font.extend_from_slice(b"calt");
+        font.extend_from_slice(&[0, 14]);
+        font.extend_from_slice(b"ccmp");
+        font.extend_from_slice(&[0, 20]);
+        font.extend_from_slice(&[0, 0, 0, 1, 0, 0]);
+        font.extend_from_slice(&[0, 0, 0, 1, 0, 0]);
+        let mut expected = font.clone();
+        expected[28 + 10 + 14 + 3] = 0; // only the `calt` lookup count
+        disable_ligatures(&mut font);
+        assert_eq!(font, expected);
+
+        // Truncated or garbage input is left alone, not a panic.
+        for len in 0..font.len() {
+            disable_ligatures(&mut font[..len].to_vec());
+        }
+    }
+
         fn unique_dir(tag: &str) -> std::path::PathBuf {
             let dir = std::env::temp_dir().join(format!(
                 "termrs-fonts-{tag}-{}-{}",
