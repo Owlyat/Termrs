@@ -38,6 +38,10 @@ use std::sync::Mutex;
 /// with no gap would freeze the window.
 const OUTPUT_GAP: Duration = Duration::from_millis(4);
 
+/// Longest wait at boot for the shells' first cursor query (normally a few
+/// milliseconds).
+const STARTUP_QUERY_LIMIT: Duration = Duration::from_millis(100);
+
 /// Redraw cadence while panes are live (spinner + PTY output).
 const FRAME: Duration = Duration::from_millis(16);
 
@@ -486,36 +490,9 @@ impl TermrsWindow {
             self.config.general.font = test_font;
         }
 
-        let size = self.config.general.font_size.max(6);
-        let custom = self.config.general.font.trim().to_string();
-        let fallbacks = self.config.general.font_fallback.clone();
-        // A bad custom font must not brick startup: retry with auto-detect.
-        let font_set = match crate::font::load_set(&custom, &fallbacks) {
-            Ok(set) => set,
-            Err(e) if !custom.is_empty() => {
-                log::warn!("font {custom:?} failed to load ({e}); falling back to auto-detect");
-                crate::font::load_set("", &fallbacks)?
-            }
-            Err(e) => return Err(format!("font load: {e}")),
-        };
-        self.log_font_set(&custom, &fallbacks);
-        log::info!(
-            "fonts: 1 primary + {} fallback(s), {size}px",
-            font_set.fallbacks.len(),
-        );
-        self.font_set = Some(font_set);
-        let mut terminal = match self.build_backend(&window, size) {
-            Ok(t) => t,
-            Err(e) if !custom.is_empty() => {
-                log::warn!("backend rejected font {custom:?} ({e}); falling back to auto-detect");
-                let set = crate::font::load_set("", &fallbacks)?;
-                self.log_font_set("", &fallbacks);
-                self.font_set = Some(set);
-                self.build_backend(&window, size)?
-            }
-            Err(e) => return Err(e),
-        };
-
+        // Shells start before fonts and the GPU, which take far longer than a
+        // spawn: they boot while those load. Their output queues until the
+        // event loop runs.
         // Output watcher: pane readers nudge this channel per chunk; the
         // nudges are coalesced into an immediate poll + redraw instead of
         // waiting for the 16ms heartbeat. Only one event is outstanding: the
@@ -568,7 +545,41 @@ impl TermrsWindow {
         // Share one braille dot buffer between the UI (writer) and the GPU
         // post-processor (reader).
         app.braille = self.braille.clone();
+        // Only ConPTY waits for this answer before running the shell.
+        if cfg!(windows) {
+            app.answer_startup_queries(STARTUP_QUERY_LIMIT);
+        }
         log::info!("app booted");
+
+        let size = self.config.general.font_size.max(6);
+        let custom = self.config.general.font.trim().to_string();
+        let fallbacks = self.config.general.font_fallback.clone();
+        // A bad custom font must not brick startup: retry with auto-detect.
+        let font_set = match crate::font::load_set(&custom, &fallbacks) {
+            Ok(set) => set,
+            Err(e) if !custom.is_empty() => {
+                log::warn!("font {custom:?} failed to load ({e}); falling back to auto-detect");
+                crate::font::load_set("", &fallbacks)?
+            }
+            Err(e) => return Err(format!("font load: {e}")),
+        };
+        self.log_font_set(&custom, &fallbacks);
+        log::info!(
+            "fonts: 1 primary + {} fallback(s), {size}px",
+            font_set.fallbacks.len(),
+        );
+        self.font_set = Some(font_set);
+        let mut terminal = match self.build_backend(&window, size) {
+            Ok(t) => t,
+            Err(e) if !custom.is_empty() => {
+                log::warn!("backend rejected font {custom:?} ({e}); falling back to auto-detect");
+                let set = crate::font::load_set("", &fallbacks)?;
+                self.log_font_set("", &fallbacks);
+                self.font_set = Some(set);
+                self.build_backend(&window, size)?
+            }
+            Err(e) => return Err(e),
+        };
 
         // Input worker: translate raw keys off the UI thread, then wake the
         // loop with the translated press as a user event.

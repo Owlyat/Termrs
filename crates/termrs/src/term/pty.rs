@@ -54,6 +54,9 @@ pub struct Pane {
     /// Tail of the previous chunk, so a query split across reads (e.g. a
     /// trailing `ESC[1` + `6t` head) is still answered.
     query_tail: Vec<u8>,
+    /// Whether a cursor-position query has been answered. ConPTY holds the
+    /// shell back until its first one is (see [`Pane::cursor_query_answered`]).
+    cursor_answered: bool,
     /// Character cell size in pixels `(width, height)`, pushed from the GPU
     /// backend (`window.rs`). Used for `CSI 16 t` replies and for reporting
     /// real window pixels on PTY resize (`None` until the first frame).
@@ -448,6 +451,7 @@ impl Pane {
             size: (FALLBACK_COLS, FALLBACK_ROWS),
             dead: false,
             query_tail: Vec::new(),
+            cursor_answered: false,
             cell_px: None,
             capture: String::new(),
             last_cmd: 0,
@@ -523,6 +527,11 @@ impl Pane {
                 self.parser.process(b"\r\n[termrs] shell exited\r\n");
             }
         n
+    }
+
+    /// True once the child's cursor-position query has been answered.
+    pub fn cursor_query_answered(&self) -> bool {
+        self.cursor_answered
     }
 
     /// Append already-stripped text to the yank buffer, recording prompt
@@ -702,6 +711,7 @@ impl Pane {
         }
         let mut reply = Vec::new();
         if dsr > 0 {
+            self.cursor_answered = true;
             let (row, col) = self.parser.screen().cursor_position();
             let report = format!("\x1b[{};{}R", row + 1, col + 1);
             for _ in 0..dsr {

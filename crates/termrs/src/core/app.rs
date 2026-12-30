@@ -1178,6 +1178,27 @@ impl App {
         Ok(app)
     }
 
+    /// Answer each new shell's first cursor query. ConPTY holds a shell back
+    /// until then, so without this a shell spawned before a slow step only
+    /// starts once that step is over. Returns as soon as every pane is
+    /// answered, or after `limit`.
+    pub(crate) fn answer_startup_queries(&mut self, limit: std::time::Duration) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < limit {
+            self.poll_panes();
+            let answered = self.workspaces.iter().all(|w| {
+                w.leaf_ids()
+                    .into_iter()
+                    .all(|id| w.pane(id).is_none_or(|p| p.cursor_query_answered()))
+            });
+            if answered {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        log::debug!("startup: a shell sent no cursor query within {limit:?}");
+    }
+
     /// Open the saved-command database on first use. Failure is logged and
     /// left as `None` so the rest of the app keeps working without commands.
     fn ensure_db(&mut self) {
