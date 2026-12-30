@@ -1941,6 +1941,23 @@ impl App {
                 p.write(&bytes);
                 R::Ok
             }
+            K::Type(text) => match self.find_pane_mut(pane_id) {
+                Some(p) => {
+                    p.write(text.as_bytes());
+                    R::Ok
+                }
+                None => R::Err(format!("pane {pane_id} is gone")),
+            },
+            K::Snapshot => match self.find_pane(pane_id) {
+                // Colors and cursor are included: a TUI often moves only a
+                // highlight or the cursor, leaving the plain text identical.
+                Some(p) => R::Text(format!(
+                    "{}\n{:?}",
+                    p.screen_text(ScreenFormat::Ansi),
+                    p.screen().cursor_position()
+                )),
+                None => R::Err(format!("pane {pane_id} is gone")),
+            },
             K::Key {
                 key,
                 modifier,

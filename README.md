@@ -162,7 +162,7 @@ Available tools:
 
 | Tool | What it does |
 |------|--------------|
-| `termrs_run_command` | Type a command and press Enter. Returns the screen, or with `wait: true` returns only the command's captured output once it finishes. |
+| `termrs_run_command` | Type a command and press Enter. Returns the screen, or waits as `wait_for` asks. |
 | `termrs_press_key` | Send a key (Enter, Escape, arrows, F1–F12, a character) with optional modifiers and repeats. |
 | `termrs_mouse_click` | Click a zero-based cell in the pane. |
 | `termrs_mouse_drag` | Drag between two cells. |
@@ -171,13 +171,20 @@ Available tools:
 | `termrs_screenshot` | Return a PNG of the pane. |
 | `termrs_pane_info` | JSON describing the pane (id, title, cwd, shell, liveness). |
 
-Example: run a command and wait for its output.
+`termrs_run_command`, `termrs_press_key`, `termrs_mouse_click` and
+`termrs_mouse_drag` accept `wait_for`, which holds the call until there is
+something to report:
+
+- `"output"`: the shell command finishes; returns only its output.
+- `"change"`: the screen (text, colors or cursor) changes and then stays still
+  for `settle_ms` (default 500); returns the screen. Use it for TUIs.
+
+Both give up after `timeout_ms` (default 15000, max 120000). A TUI that is slow
+to draw may need a larger `settle_ms`.
 
 ```json
-{
-  "name": "termrs_run_command",
-  "arguments": { "command": "echo hello", "wait": true }
-}
+{ "name": "termrs_run_command", "arguments": { "command": "cargo test", "wait_for": "output" } }
+{ "name": "termrs_press_key", "arguments": { "key": "Down", "wait_for": "change" } }
 ```
 
 There is deliberately no MCP tool that quits the application.

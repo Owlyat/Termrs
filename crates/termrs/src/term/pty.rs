@@ -68,6 +68,8 @@ pub struct Pane {
     last_cmd: usize,
     /// Output offsets of OSC 133 prompt markers (shell integration).
     pub(crate) markers: Vec<usize>,
+    /// Prompt markers ever seen; unlike `markers` it is never trimmed.
+    prompts_seen: usize,
     /// The line currently being typed, and the last submitted command line,
     /// so the shell's echo of the command can be dropped when yanking.
     input_line: String,
@@ -456,6 +458,7 @@ impl Pane {
             capture: String::new(),
             last_cmd: 0,
             markers: Vec::new(),
+            prompts_seen: 0,
             input_line: String::new(),
             last_input: String::new(),
             last_prompt: None,
@@ -572,6 +575,7 @@ impl Pane {
         }
         let base = self.capture.len();
         for m in marks {
+            self.prompts_seen += 1;
             self.markers.push(base + m);
         }
         // Prompt markers normally trim away with the capture, but a stream of
@@ -1052,7 +1056,7 @@ impl Pane {
     /// shell prints a ready prompt, so an increase after sending a command
     /// means that command has finished.
     pub fn prompt_count(&self) -> usize {
-        self.markers.len()
+        self.prompts_seen
     }
 
     /// Working directory last reported by the shell.

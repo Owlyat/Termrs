@@ -46,6 +46,10 @@ pub struct McpQuery {
 /// What the tool wants the pane to do.
 pub enum McpQueryKind {
     Run(String),
+    /// Type text without pressing Enter.
+    Type(String),
+    /// Everything visible (text, colors, cursor), for change detection.
+    Snapshot,
     Key {
         key: String,
         modifier: Option<String>,
@@ -200,10 +204,12 @@ pub fn start_pane_mcp(
             },
             instructions: Some(
                 "This server controls ONE terminal pane of the termrs app. Use \
-                 termrs_run_command to execute shell commands and read their output \
-                 (set `wait` to true to wait for the command's output to change and \
-                 return just that output), termrs_press_key, termrs_mouse_click and \
-                 termrs_mouse_drag to drive interactive programs, termrs_get_screen to \
+                 termrs_run_command to execute shell commands, termrs_press_key, \
+                 termrs_mouse_click and termrs_mouse_drag to drive interactive programs. \
+                 All four accept `wait_for`, which blocks the call until there is a \
+                 result: \"output\" waits for a shell command to finish and returns its \
+                 output; \"change\" waits for the screen to change and settle and returns \
+                 the screen (use it for TUIs). Use termrs_get_screen to \
                  inspect the current terminal, and termrs_screenshot for an image of \
                  the pane. There is deliberately no tool to close the app."
                     .into(),
@@ -383,57 +389,210 @@ async fn run_command(
     shared: &McpShared,
     tool: RunCommandTool,
 ) -> Result<CallToolResult, CallToolError> {
-    let wait = tool.wait.unwrap_or(false);
-    // When waiting, snapshot the last command's output and prompt count so the
-    // new command can be detected as finished.
-    let before = if wait {
-        Some(command_output(shared).await?)
+    // `wait: true` is the older spelling of `wait_for: "output"`.
+    let legacy = tool.wait.unwrap_or(false).then_some("output");
+    let wait = Wait::parse(
+        tool.wait_for.as_deref().or(legacy),
+        tool.timeout_ms,
+        tool.interval_ms,
+        tool.settle_ms,
+        tool.format.as_deref(),
+    )?;
+    let kind = if wait.mode == WaitFor::Change {
+        // Type first and take the baseline after the echo, so the echo of the
+        // command itself does not count as the change.
+        let empty = snapshot(shared).await?;
+        check(ask(shared, McpQueryKind::Type(tool.command)).await?)?;
+        let second = Duration::from_secs(1);
+        let echo_settle = Duration::from_millis(150);
+        wait_for_change(shared, &empty, echo_settle, second, Duration::from_millis(50)).await?;
+        McpQueryKind::Run(String::new())
     } else {
-        None
+        McpQueryKind::Run(tool.command)
     };
-    if let McpReply::Err(e) = ask(shared, McpQueryKind::Run(tool.command)).await? {
-        return Err(CallToolError::from_message(e));
-    }
-    match before {
-        Some((before_text, before_prompts)) => {
-            let timeout =
-                Duration::from_millis(tool.timeout_ms.unwrap_or(15_000).clamp(100, 120_000));
-            let interval = Duration::from_millis(tool.interval_ms.unwrap_or(250).clamp(50, 5_000));
-            let start = std::time::Instant::now();
-            loop {
-                if start.elapsed() >= timeout {
-                    return Err(CallToolError::from_message(format!(
-                        "timed out after {}ms, no new output",
-                        timeout.as_millis()
-                    )));
-                }
-                tokio::time::sleep(interval).await;
-                let (text, prompts) = match command_output(shared).await {
-                    Ok(v) => v,
-                    Err(e) => return Err(e),
-                };
-                // With shell integration, a new prompt marker means the command
-                // has finished. Without it, fall back to output changing.
-                let finished = if before_prompts > 0 || prompts > 0 {
-                    prompts > before_prompts
-                } else {
-                    text != before_text
-                };
-                if finished {
-                    return Ok(CallToolResult::text_content(vec![TextContent::from(text)]));
-                }
-            }
-        }
-        None => {
+    let sent = send_and_wait(shared, kind, &wait).await?;
+    match sent {
+        Sent::Waited(result) => Ok(result),
+        Sent::Reply(_) => {
             // No waiting: give the shell a moment to produce output, then return
             // what is on screen.
             tokio::time::sleep(Duration::from_millis(250)).await;
-            let ansi = wants_ansi(tool.format.as_deref());
-            match screen_text(shared, ansi).await {
-                Ok(text) => Ok(CallToolResult::text_content(vec![TextContent::from(text)])),
-                Err(e) => Err(e),
-            }
+            let text = screen_text(shared, wait.ansi).await?;
+            Ok(CallToolResult::text_content(vec![text_block(text)]))
         }
+    }
+}
+
+/// What an input tool waits for after sending its input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitFor {
+    Nothing,
+    /// The shell command finishes.
+    Output,
+    /// The screen changes, then stays still.
+    Change,
+}
+
+/// Parsed and clamped waiting arguments of an input tool.
+struct Wait {
+    mode: WaitFor,
+    timeout: Duration,
+    interval: Duration,
+    settle: Duration,
+    ansi: bool,
+}
+
+impl Wait {
+    fn parse(
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        interval_ms: Option<u64>,
+        settle_ms: Option<u64>,
+        format: Option<&str>,
+    ) -> Result<Self, CallToolError> {
+        let named = wait_for.unwrap_or("none").trim().to_ascii_lowercase();
+        let mode = match named.as_str() {
+            "none" | "" => WaitFor::Nothing,
+            "output" => WaitFor::Output,
+            "change" => WaitFor::Change,
+            other => {
+                return Err(CallToolError::from_message(format!(
+                    "unknown wait_for {other:?} (use none, output or change)"
+                )));
+            }
+        };
+        let interval = if mode == WaitFor::Change { 100 } else { 250 };
+        Ok(Self {
+            mode,
+            timeout: Duration::from_millis(timeout_ms.unwrap_or(15_000).clamp(100, 120_000)),
+            interval: Duration::from_millis(interval_ms.unwrap_or(interval).clamp(50, 5_000)),
+            settle: Duration::from_millis(settle_ms.unwrap_or(500).min(10_000)),
+            ansi: wants_ansi(format),
+        })
+    }
+}
+
+/// Outcome of [`send_and_wait`].
+enum Sent {
+    /// Nothing to wait for: the pane's reply to the input.
+    Reply(McpReply),
+    /// The finished tool result after waiting.
+    Waited(CallToolResult),
+}
+
+/// Turn an error reply into a tool error.
+fn check(reply: McpReply) -> Result<McpReply, CallToolError> {
+    match reply {
+        McpReply::Err(e) => Err(CallToolError::from_message(e)),
+        other => Ok(other),
+    }
+}
+
+/// Send one input to the pane, then block as `wait` asks.
+async fn send_and_wait(
+    shared: &McpShared,
+    input: McpQueryKind,
+    wait: &Wait,
+) -> Result<Sent, CallToolError> {
+    let text = match wait.mode {
+        WaitFor::Nothing => return Ok(Sent::Reply(check(ask(shared, input).await?)?)),
+        WaitFor::Output => {
+            let before = command_output(shared).await?;
+            check(ask(shared, input).await?)?;
+            wait_for_output(shared, before, wait).await?
+        }
+        WaitFor::Change => {
+            let before = snapshot(shared).await?;
+            check(ask(shared, input).await?)?;
+            let seen =
+                wait_for_change(shared, &before, wait.settle, wait.timeout, wait.interval).await?;
+            let note = match seen {
+                Change::Settled => "",
+                Change::StillChanging => "[timed out while the screen was still changing]\n",
+                Change::Unchanged => {
+                    return Err(CallToolError::from_message(format!(
+                        "timed out after {}ms, the screen did not change",
+                        wait.timeout.as_millis()
+                    )));
+                }
+            };
+            format!("{note}{}", screen_text(shared, wait.ansi).await?)
+        }
+    };
+    Ok(Sent::Waited(CallToolResult::text_content(vec![text_block(
+        text,
+    )])))
+}
+
+/// Wait until the command running after `before` finishes; return its output.
+async fn wait_for_output(
+    shared: &McpShared,
+    (before_text, before_prompts): (String, usize),
+    wait: &Wait,
+) -> Result<String, CallToolError> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < wait.timeout {
+        tokio::time::sleep(wait.interval).await;
+        let (text, prompts) = command_output(shared).await?;
+        // With shell integration, a new prompt marker means the command has
+        // finished. Without it, fall back to output changing.
+        let finished = if before_prompts > 0 || prompts > 0 {
+            prompts > before_prompts
+        } else {
+            text != before_text
+        };
+        if finished {
+            return Ok(text);
+        }
+    }
+    Err(CallToolError::from_message(format!(
+        "timed out after {}ms, no new output (for a TUI use wait_for \"change\")",
+        wait.timeout.as_millis()
+    )))
+}
+
+/// How a wait for a screen change ended.
+enum Change {
+    Settled,
+    StillChanging,
+    Unchanged,
+}
+
+/// Poll until the screen differs from `before` and then holds still for
+/// `settle`, or `timeout` passes.
+async fn wait_for_change(
+    shared: &McpShared,
+    before: &str,
+    settle: Duration,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<Change, CallToolError> {
+    let start = std::time::Instant::now();
+    let mut last = before.to_string();
+    let mut changed_at = None;
+    loop {
+        tokio::time::sleep(interval.min(timeout.saturating_sub(start.elapsed()))).await;
+        let now = snapshot(shared).await?;
+        if now != last {
+            last = now;
+            changed_at = Some(std::time::Instant::now());
+        }
+        if changed_at.is_some_and(|t| t.elapsed() >= settle) {
+            return Ok(Change::Settled);
+        }
+        if start.elapsed() >= timeout {
+            return Ok(match changed_at {
+                Some(_) => Change::StillChanging,
+                None => Change::Unchanged,
+            });
+        }
+    }
+}
+
+async fn snapshot(shared: &McpShared) -> Result<String, CallToolError> {
+    match check(ask(shared, McpQueryKind::Snapshot).await?)? {
+        McpReply::Text(text) => Ok(text),
+        _ => Err(CallToolError::from_message("pane returned no snapshot")),
     }
 }
 
@@ -451,22 +610,28 @@ async fn press_key(
     shared: &McpShared,
     tool: PressKeyTool,
 ) -> Result<CallToolResult, CallToolError> {
+    let wait = Wait::parse(
+        tool.wait_for.as_deref(),
+        tool.timeout_ms,
+        tool.interval_ms,
+        tool.settle_ms,
+        tool.format.as_deref(),
+    )?;
     let times = tool.times.unwrap_or(1).clamp(1, 100);
     let ok = if times == 1 {
         "key sent".to_string()
     } else {
         format!("key sent x{times}")
     };
-    simple(
-        shared,
-        McpQueryKind::Key {
-            key: tool.key,
-            modifier: tool.modifier,
-            times,
-        },
-        &ok,
-    )
-    .await
+    let kind = McpQueryKind::Key {
+        key: tool.key,
+        modifier: tool.modifier,
+        times,
+    };
+    match send_and_wait(shared, kind, &wait).await? {
+        Sent::Waited(result) => Ok(result),
+        Sent::Reply(_) => Ok(CallToolResult::text_content(vec![text_block(ok)])),
+    }
 }
 
 /// Parse a tool's `button` argument (defaults to left).
@@ -482,15 +647,18 @@ fn mouse_button_arg(button: Option<&str>) -> Result<crate::mouse::MouseButton, C
     }
 }
 
-/// Await a query whose success reply is a short status string.
+/// Send a mouse input whose success reply is a short status string.
 async fn mouse_result(
     shared: &McpShared,
     kind: McpQueryKind,
+    wait: &Wait,
 ) -> Result<CallToolResult, CallToolError> {
-    match ask(shared, kind).await? {
-        McpReply::Text(text) => Ok(CallToolResult::text_content(vec![text_block(text)])),
-        McpReply::Err(e) => Err(CallToolError::from_message(e)),
-        _ => Err(CallToolError::from_message("pane returned no status")),
+    match send_and_wait(shared, kind, wait).await? {
+        Sent::Waited(result) => Ok(result),
+        Sent::Reply(McpReply::Text(text)) => {
+            Ok(CallToolResult::text_content(vec![text_block(text)]))
+        }
+        Sent::Reply(_) => Err(CallToolError::from_message("pane returned no status")),
     }
 }
 
@@ -499,16 +667,20 @@ async fn mouse_click(
     tool: MouseClickTool,
 ) -> Result<CallToolResult, CallToolError> {
     let button = mouse_button_arg(tool.button.as_deref())?;
-    mouse_result(
-        shared,
-        McpQueryKind::Mouse {
-            col: tool.col,
-            row: tool.row,
-            button,
-            modifier: tool.modifier,
-        },
-    )
-    .await
+    let wait = Wait::parse(
+        tool.wait_for.as_deref(),
+        tool.timeout_ms,
+        tool.interval_ms,
+        tool.settle_ms,
+        tool.format.as_deref(),
+    )?;
+    let kind = McpQueryKind::Mouse {
+        col: tool.col,
+        row: tool.row,
+        button,
+        modifier: tool.modifier,
+    };
+    mouse_result(shared, kind, &wait).await
 }
 
 async fn mouse_drag(
@@ -516,16 +688,20 @@ async fn mouse_drag(
     tool: MouseDragTool,
 ) -> Result<CallToolResult, CallToolError> {
     let button = mouse_button_arg(tool.button.as_deref())?;
-    mouse_result(
-        shared,
-        McpQueryKind::Drag {
-            from: (tool.col, tool.row),
-            to: (tool.to_col, tool.to_row),
-            button,
-            modifier: tool.modifier,
-        },
-    )
-    .await
+    let wait = Wait::parse(
+        tool.wait_for.as_deref(),
+        tool.timeout_ms,
+        tool.interval_ms,
+        tool.settle_ms,
+        tool.format.as_deref(),
+    )?;
+    let kind = McpQueryKind::Drag {
+        from: (tool.col, tool.row),
+        to: (tool.to_col, tool.to_row),
+        button,
+        modifier: tool.modifier,
+    };
+    mouse_result(shared, kind, &wait).await
 }
 
 //***********//
@@ -535,11 +711,13 @@ async fn mouse_drag(
 #[mcp_tool(
     name = "termrs_run_command",
     title = "Run a shell command in the pane",
-    description = "Type a command into this pane's shell and press Enter. By default it \
-                   returns the terminal contents after a short delay; set `format` to \
-                   \"ansi\" for ANSI SGR color escapes, otherwise plain text. Set `wait` to \
-                   true to wait until the command's captured output changes and return just \
-                   that output (plain text) instead, giving up after `timeout_ms`.",
+    description = "Type a command into this pane's shell and press Enter. Set `wait_for` \
+                   to block until there is a result: \"output\" waits for the command to \
+                   finish and returns only its output (for commands that exit); \
+                   \"change\" waits for the screen to change and stay still for \
+                   `settle_ms`, then returns the screen (for TUIs and programs that keep \
+                   running). Without it, returns the screen after a short delay. Waits \
+                   give up after `timeout_ms`.",
     destructive_hint = true,
     open_world_hint = true
 )]
@@ -547,19 +725,25 @@ async fn mouse_drag(
 pub struct RunCommandTool {
     /// The full command line to run (without a trailing newline).
     pub command: String,
-    /// `"ansi"` for SGR-colored output, anything else (or omitted) for plain text.
-    /// Ignored when `wait` is true.
+    /// `"ansi"` for an SGR-colored screen, anything else (or omitted) for plain text.
     #[serde(default)]
     pub format: Option<String>,
-    /// Wait for the command's output to change, then return it (default false).
+    /// Older spelling of `wait_for: "output"`.
     #[serde(default)]
     pub wait: Option<bool>,
-    /// Max milliseconds to wait when `wait` is true (100-120000, default 15000).
+    /// What to wait for: "none" (default), "output" (command finished) or
+    /// "change" (screen changed and settled, for TUIs).
+    #[serde(default)]
+    pub wait_for: Option<String>,
+    /// Max milliseconds to wait (100-120000, default 15000).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
-    /// Poll interval in milliseconds when `wait` is true (50-5000, default 250).
+    /// Poll interval in milliseconds (50-5000, default 100 for "change", 250 for "output").
     #[serde(default)]
     pub interval_ms: Option<u64>,
+    /// With "change": how long the screen must stay still (0-10000 ms, default 500).
+    #[serde(default)]
+    pub settle_ms: Option<u64>,
 }
 
 #[mcp_tool(
@@ -568,7 +752,9 @@ pub struct RunCommandTool {
     description = "Send a single key press to the pane, e.g. for interactive programs. \
                    `key` is one of Enter, Escape, Backspace, Tab, Up, Down, Left, Right, \
                    Home, End, PageUp, PageDown, Delete, Insert, F1..F12, or one character. \
-                   `times` repeats the press (1-100, default 1), e.g. Down x4.",
+                   `times` repeats the press (1-100, default 1), e.g. Down x4. Set `wait_for` to \
+                   \"change\" to block until the screen reacts, or \"output\" until a \
+                   command finishes.",
     destructive_hint = true
 )]
 #[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
@@ -581,6 +767,22 @@ pub struct PressKeyTool {
     /// How many times to press the key (1-100, default 1).
     #[serde(default)]
     pub times: Option<u32>,
+    /// What to wait for: "none" (default), "output" (command finished) or
+    /// "change" (screen changed and settled, for TUIs).
+    #[serde(default)]
+    pub wait_for: Option<String>,
+    /// Max milliseconds to wait (100-120000, default 15000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Poll interval in milliseconds (50-5000, default 100 for "change", 250 for "output").
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+    /// With "change": how long the screen must stay still (0-10000 ms, default 500).
+    #[serde(default)]
+    pub settle_ms: Option<u64>,
+    /// `"ansi"` for an SGR-colored screen, anything else (or omitted) for plain text.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 #[mcp_tool(
@@ -590,7 +792,9 @@ pub struct PressKeyTool {
                    interactive apps that enable mouse tracking. Coordinates are zero-based \
                    cells within the pane's text grid: `col` from the left edge, `row` from \
                    the top edge. `button` is left (default), middle or right, and `modifier` \
-                   may contain Ctrl, Alt, Shift.",
+                   may contain Ctrl, Alt, Shift. Set `wait_for` to \
+                   \"change\" to block until the screen reacts, or \"output\" until a \
+                   command finishes.",
     destructive_hint = true
 )]
 #[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
@@ -605,6 +809,22 @@ pub struct MouseClickTool {
     /// Optional modifier containing any of Ctrl, Alt, Shift.
     #[serde(default)]
     pub modifier: Option<String>,
+    /// What to wait for: "none" (default), "output" (command finished) or
+    /// "change" (screen changed and settled, for TUIs).
+    #[serde(default)]
+    pub wait_for: Option<String>,
+    /// Max milliseconds to wait (100-120000, default 15000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Poll interval in milliseconds (50-5000, default 100 for "change", 250 for "output").
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+    /// With "change": how long the screen must stay still (0-10000 ms, default 500).
+    #[serde(default)]
+    pub settle_ms: Option<u64>,
+    /// `"ansi"` for an SGR-colored screen, anything else (or omitted) for plain text.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 #[mcp_tool(
@@ -614,7 +834,9 @@ pub struct MouseClickTool {
                    release, for interactive apps that enable mouse tracking. Coordinates are \
                    zero-based cells within the pane's text grid: (`col`, `row`) is the start \
                    and (`to_col`, `to_row`) the end. `button` is left (default), middle or \
-                   right, and `modifier` may contain Ctrl, Alt, Shift.",
+                   right, and `modifier` may contain Ctrl, Alt, Shift. Set `wait_for` to \
+                   \"change\" to block until the screen reacts, or \"output\" until a \
+                   command finishes.",
     destructive_hint = true
 )]
 #[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
@@ -633,6 +855,22 @@ pub struct MouseDragTool {
     /// Optional modifier containing any of Ctrl, Alt, Shift.
     #[serde(default)]
     pub modifier: Option<String>,
+    /// What to wait for: "none" (default), "output" (command finished) or
+    /// "change" (screen changed and settled, for TUIs).
+    #[serde(default)]
+    pub wait_for: Option<String>,
+    /// Max milliseconds to wait (100-120000, default 15000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Poll interval in milliseconds (50-5000, default 100 for "change", 250 for "output").
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+    /// With "change": how long the screen must stay still (0-10000 ms, default 500).
+    #[serde(default)]
+    pub settle_ms: Option<u64>,
+    /// `"ansi"` for an SGR-colored screen, anything else (or omitted) for plain text.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 #[mcp_tool(

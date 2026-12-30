@@ -6707,7 +6707,7 @@ mod mcp_tests {
                     match rx.recv_timeout(Duration::from_millis(100)) {
                         Ok(q) => {
                             let reply = match q.kind {
-                                McpQueryKind::Run(_) | McpQueryKind::Key { .. }
+                                McpQueryKind::Run(_) | McpQueryKind::Type(_) | McpQueryKind::Key { .. }
                                 | McpQueryKind::Interrupt => McpReply::Ok,
                                 McpQueryKind::Mouse { button, .. } => {
                                     McpReply::Text(format!("clicked {button:?}"))
@@ -6719,6 +6719,7 @@ mod mcp_tests {
                                 McpQueryKind::ScreenAnsi => {
                                     McpReply::Text("SCREEN-\x1b[31mRED\x1b[0m".into())
                                 }
+                                McpQueryKind::Snapshot => McpReply::Text("STILL".into()),
                                 McpQueryKind::LastOutput => McpReply::Output {
                                     text: "COMMAND-OUTPUT".into(),
                                     prompts: 1,
@@ -7013,6 +7014,82 @@ mod mcp_tests {
             stop.store(true, Ordering::Relaxed);
             let _ = responder.join();
             drop(server);
+        }
+
+        /// `wait_for: "change"` blocks until the screen differs after the input,
+        /// and errors when it never does.
+        #[test]
+        fn press_key_wait_for_change() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let server = start_pane_mcp(rt.handle(), tx, 7, 0).expect("server starts");
+            let url = format!("http://127.0.0.1:{}/mcp", server.port);
+
+            // Only the "Down" key changes what the fake screen shows.
+            let responder = std::thread::spawn(move || {
+                let mut screen = "MENU-1";
+                while let Ok(q) = rx.recv_timeout(Duration::from_millis(5000)) {
+                    let reply = match q.kind {
+                        McpQueryKind::Key { key, .. } => {
+                            if key == "Down" {
+                                screen = "MENU-2";
+                            }
+                            McpReply::Ok
+                        }
+                        McpQueryKind::Snapshot | McpQueryKind::Screen => {
+                            McpReply::Text(screen.into())
+                        }
+                        _ => McpReply::Ok,
+                    };
+                    let _ = q.reply.send(reply);
+                }
+            });
+
+            let init = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "termrs-test", "version": "0.0" }
+                }
+            })
+            .to_string();
+            let (_, session) = post_rpc(&url, &init, None);
+            let session = session.expect("initialize returned a session id");
+            let ready = serde_json::json!({
+                "jsonrpc": "2.0", "method": "notifications/initialized"
+            })
+            .to_string();
+            let _ = post_rpc(&url, &ready, Some(&session));
+
+            let press = |key: &str| {
+                let body = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "termrs_press_key",
+                        "arguments": {
+                            "key": key,
+                            "wait_for": "change",
+                            "timeout_ms": 1000,
+                            "settle_ms": 100,
+                            "interval_ms": 50
+                        }
+                    }
+                })
+                .to_string();
+                post_rpc(&url, &body, Some(&session)).0
+            };
+            let changed = press("Down");
+            assert!(changed.contains("MENU-2"), "wait for change: {changed}");
+            let still = press("Up");
+            assert!(still.contains("did not change"), "unchanged screen: {still}");
+
+            drop(server);
+            let _ = responder.join();
         }
 
         #[test]
