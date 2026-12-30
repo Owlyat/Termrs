@@ -15,6 +15,8 @@ use crate::font::FontEntry;
 use crate::image_view::ImageView;
 use crate::keys::{self, Key, KeyKind, KeyPress, Mods};
 use crate::layout::LayoutFile;
+use crate::config::Startup;
+use crate::profiles::{self, Profile};
 use crate::pty::{ScreenFormat, ScreenSource};
 use crate::scrollback::ScrollbackView;
 use crate::workspace::{Direction, SplitDir, Workspace};
@@ -49,7 +51,7 @@ pub(crate) struct ClosingPane {
 }
 
 /// Inbox menu actions (workspaces + status overview).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsAction {
     Switch(usize),
     New,
@@ -62,6 +64,47 @@ pub enum WsAction {
     NewCommand,
     /// Import commands from a cheat.sh sheet (topic prompt, tick to save).
     ImportCheat,
+    /// Save all workspaces as a named profile (name prompt).
+    SaveProfile,
+    /// The "Load" submenu row.
+    LoadMenu,
+    /// The "Remove" submenu row.
+    RemoveMenu,
+    LoadProfile(String),
+    RemoveProfile(String),
+    /// Placeholder row of an empty submenu.
+    NoProfile,
+}
+
+/// One dropdown row: an action, or a submenu when `children` is not empty.
+/// The menu widget and mouse hit-testing are both built from these.
+struct MenuRow {
+    label: String,
+    action: WsAction,
+    children: Vec<MenuRow>,
+}
+
+impl MenuRow {
+    fn new(label: impl Into<String>, action: WsAction) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            children: Vec::new(),
+        }
+    }
+
+    fn item(&self) -> MenuItem<WsAction> {
+        if self.children.is_empty() {
+            return MenuItem::item(self.label.clone(), self.action.clone());
+        }
+        let mut group = MenuItem::group(
+            self.label.clone(),
+            self.children.iter().map(MenuRow::item).collect(),
+        );
+        // Tagged so a highlighted submenu row can be told apart.
+        group.data = Some(self.action.clone());
+        group
+    }
 }
 
 /// What a mouse button press did (for status/tests; report bytes go
@@ -899,6 +942,10 @@ pub struct App {
     /// while `menu_open` routes keys to it.
     pub(crate) menu: MenuState<WsAction>,
     pub(crate) menu_open: bool,
+    /// Saved profile names, re-read whenever the menu opens.
+    profiles: Vec<String>,
+    /// Startup commands of the session: `[[startup]]`, or the loaded profile's.
+    startup: Vec<Startup>,
     /// Command palette overlay (ctrl+p).
     pub(crate) palette: Option<Palette>,
     /// SQLite database of saved commands (ctrl+r picker, ctrl+shift+r save).
@@ -1105,6 +1152,8 @@ impl App {
             prompt: None,
             menu: MenuState::new(Vec::new()),
             menu_open: false,
+            profiles: Vec::new(),
+            startup: Vec::new(),
             palette: None,
             db: None,
             db_path,
@@ -1161,8 +1210,10 @@ impl App {
         // `--server` and `--fast` are isolated sessions without the user's
         // workspaces, so `[[startup]]` does not apply to them.
         if !(server_mode || fast) {
+            app.startup = app.config.startup.clone();
             app.run_startup_commands();
         }
+        app.refresh_profiles();
         // A command supplied on the command line (desktop "Terminal=true"
         // entries, exo-open --launch TerminalEmulator) is typed into the
         // freshly spawned shell, exactly as if the user had typed it.
@@ -1183,10 +1234,10 @@ impl App {
         Ok(app)
     }
 
-    /// Type each `[[startup]]` command into its pane. An entry naming a
+    /// Type each startup command into its pane. An entry naming a
     /// workspace or pane that does not exist is reported and skipped.
     fn run_startup_commands(&mut self) {
-        for entry in &self.config.startup {
+        for entry in &self.startup {
             let command = entry.command.trim_end_matches(['\r', '\n']);
             if command.is_empty() {
                 continue;
@@ -2990,6 +3041,7 @@ impl App {
             return;
         }
         match kind {
+            PromptKind::SaveProfile => self.save_profile(input),
             PromptKind::RenameWorkspace => {
                 let name: String = input.lines().next().unwrap_or("ws").trim().into();
                 if !name.is_empty() {
@@ -3809,47 +3861,70 @@ impl App {
         self.build_menu();
     }
 
-    /// Build menu items (workspaces with live status + actions).
-    fn build_menu(&mut self) {
-        let mut ws_items: Vec<MenuItem<WsAction>> = self
+    /// Menu groups in bar order (names match [`App::MENU_GROUPS`]).
+    fn menu_rows(&self) -> Vec<Vec<MenuRow>> {
+        let mut workspaces: Vec<MenuRow> = self
             .workspaces
             .iter()
             .enumerate()
             .map(|(i, w)| {
                 let cur = if i == self.current { ">" } else { " " };
-                MenuItem::item(
+                MenuRow::new(
                     format!("{cur}{}: {} [{}]", i + 1, w.name, w.status_line()),
                     WsAction::Switch(i),
                 )
             })
             .collect();
-        if ws_items.is_empty() {
-            ws_items.push(MenuItem::item("(no workspace)", WsAction::New));
+        if workspaces.is_empty() {
+            workspaces.push(MenuRow::new("(no workspace)", WsAction::New));
         }
-        self.menu = MenuState::new(vec![
-            MenuItem::group("Workspaces", ws_items),
-            MenuItem::group(
-                "Actions",
-                vec![
-                    MenuItem::item("New workspace", WsAction::New),
-                    MenuItem::item("Clone current workspace", WsAction::CloneCurrent),
-                    MenuItem::item("Close current workspace", WsAction::CloseCurrent),
-                    MenuItem::item("Rename current workspace", WsAction::RenameCurrent),
-                ],
-            ),
-            MenuItem::group(
-                "Commands",
-                vec![
-                    MenuItem::item("Import commands from cheat.sh…", WsAction::ImportCheat),
-                    MenuItem::item("Saved commands (pick & run)", WsAction::SavedCommands),
-                    MenuItem::item("Add command…", WsAction::NewCommand),
-                ],
-            ),
-        ]);
+        let submenu = |label: &str, menu: WsAction, pick: fn(String) -> WsAction| {
+            let mut row = MenuRow::new(label, menu);
+            row.children = self
+                .profiles
+                .iter()
+                .map(|n| MenuRow::new(n.clone(), pick(n.clone())))
+                .collect();
+            if row.children.is_empty() {
+                row.children
+                    .push(MenuRow::new("(no profile)", WsAction::NoProfile));
+            }
+            row
+        };
+        vec![
+            workspaces,
+            vec![
+                MenuRow::new("New workspace", WsAction::New),
+                MenuRow::new("Clone current workspace", WsAction::CloneCurrent),
+                MenuRow::new("Close current workspace", WsAction::CloseCurrent),
+                MenuRow::new("Rename current workspace", WsAction::RenameCurrent),
+            ],
+            vec![
+                MenuRow::new("Import commands from cheat.sh…", WsAction::ImportCheat),
+                MenuRow::new("Saved commands (pick & run)", WsAction::SavedCommands),
+                MenuRow::new("Add command…", WsAction::NewCommand),
+            ],
+            vec![
+                MenuRow::new("Save profile…", WsAction::SaveProfile),
+                submenu("Load", WsAction::LoadMenu, WsAction::LoadProfile),
+                submenu("Remove", WsAction::RemoveMenu, WsAction::RemoveProfile),
+            ],
+        ]
+    }
+
+    /// Build the menu widget state from [`App::menu_rows`].
+    fn build_menu(&mut self) {
+        let groups = Self::MENU_GROUPS
+            .iter()
+            .zip(self.menu_rows())
+            .map(|(name, rows)| MenuItem::group(*name, rows.iter().map(MenuRow::item).collect()))
+            .collect();
+        self.menu = MenuState::new(groups);
     }
 
     /// Open the inbox dropdown (ctrl+o).
     pub(crate) fn open_inbox(&mut self) {
+        self.refresh_profiles();
         self.build_menu();
         // Highlight the first group and expand it, so the dropdown is
         // visible immediately instead of only after a navigation key, then
@@ -3956,7 +4031,106 @@ impl App {
             WsAction::ImportCheat => {
                 self.prompt = Some(Prompt::open(PromptKind::CheatSheet));
             }
+            WsAction::SaveProfile => {
+                self.prompt = Some(Prompt::open(PromptKind::SaveProfile));
+            }
+            WsAction::LoadProfile(name) => self.load_profile(&name),
+            WsAction::RemoveProfile(name) => self.remove_profile(&name),
+            // Submenu rows open in the widget; the placeholder does nothing.
+            WsAction::LoadMenu | WsAction::RemoveMenu | WsAction::NoProfile => {}
         }
+    }
+
+    fn profile_dir(&self) -> PathBuf {
+        self.config.state_dir().join("profiles")
+    }
+
+    fn refresh_profiles(&mut self) {
+        self.profiles = profiles::list(&self.profile_dir());
+    }
+
+    /// Save every workspace under `name`. Overwriting keeps the file's
+    /// `[[startup]]`, so hand edits survive; a new profile gets the session's.
+    pub(crate) fn save_profile(&mut self, name: &str) {
+        self.complete_closing();
+        let result = profiles::path(&self.profile_dir(), name).and_then(|file| {
+            let startup = if file.exists() {
+                // An unreadable file is reported, never silently replaced.
+                profiles::load(&file)?.startup
+            } else {
+                self.startup.clone()
+            };
+            let profile = Profile {
+                workspaces: LayoutFile::from_workspaces(&self.workspaces).workspaces,
+                startup,
+            };
+            profiles::save(&file, &profile)?;
+            Ok((file, profile))
+        });
+        self.status = match result {
+            Ok((file, p)) => format!(
+                "profile {name} saved ({} workspace(s), {} startup command(s)) to {}",
+                p.workspaces.len(),
+                p.startup.len(),
+                file.display()
+            ),
+            Err(e) => format!("save profile failed: {e}"),
+        };
+        log::info!("{}", self.status);
+        self.refresh_profiles();
+    }
+
+    /// Replace all workspaces with the profile's and run its startup commands.
+    /// The running shells are closed only once the new ones have started.
+    pub(crate) fn load_profile(&mut self, name: &str) {
+        let profile = match profiles::path(&self.profile_dir(), name)
+            .and_then(|file| profiles::load(&file))
+        {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("load profile failed: {e}");
+                return;
+            }
+        };
+        let wanted = profile.workspaces.len();
+        let workspaces = LayoutFile {
+            workspaces: profile.workspaces,
+        }
+        .build(
+            &self.config.general.shell,
+            self.config.general.scrollback,
+            &self.rt,
+            &self.wake,
+            &self.env,
+        );
+        if workspaces.is_empty() {
+            self.status = format!("load profile failed: {name} has no usable workspace");
+            return;
+        }
+        self.status = format!(
+            "profile {name} loaded ({} of {wanted} workspace(s))",
+            workspaces.len()
+        );
+        self.closing.clear();
+        self.workspaces = workspaces;
+        self.current = 0;
+        self.ws_mut().mark_seen();
+        let focused = self.ws().focused;
+        self.queue_fx(focused, FxKind::Fresh);
+        self.startup = profile.startup;
+        self.run_startup_commands();
+        log::info!("loaded profile {name}");
+    }
+
+    pub(crate) fn remove_profile(&mut self, name: &str) {
+        let result = profiles::path(&self.profile_dir(), name)
+            .and_then(|file| std::fs::remove_file(file).map_err(|e| e.to_string()));
+        self.status = match result {
+            Ok(()) => format!("profile {name} removed"),
+            Err(e) => format!("remove profile failed: {e}"),
+        };
+        log::info!("{}", self.status);
+        self.refresh_profiles();
     }
 
     /// Palette state (for rendering).
@@ -4515,7 +4689,7 @@ impl App {
     /// Top-level menu groups, in bar order. Must stay in sync with
     /// [`App::build_menu`]; the bar renders ` {name} ` per group after one
     /// leading space (see `tui-menu`'s `Menu` widget).
-    const MENU_GROUPS: [&'static str; 3] = ["Workspaces", "Actions", "Commands"];
+    const MENU_GROUPS: [&'static str; 4] = ["Workspaces", "Actions", "Commands", "Profiles"];
 
     /// Start column (0-based) of menu group `g` in the top bar.
     fn menu_group_start(group: usize) -> u16 {
@@ -4538,102 +4712,66 @@ impl App {
         None
     }
 
-    /// Dropdown labels for group `g`, mirroring [`App::build_menu`] so
-    /// hit-testing matches what `tui-menu` renders.
-    fn menu_group_labels(&self, group: usize) -> Vec<String> {
-        match group {
-            0 => {
-                let labels: Vec<String> = self
-                    .workspaces
-                    .iter()
-                    .enumerate()
-                    .map(|(i, w)| {
-                        let cur = if i == self.current { ">" } else { " " };
-                        format!("{cur}{}: {} [{}]", i + 1, w.name, w.status_line())
-                    })
-                    .collect();
-                if labels.is_empty() {
-                    vec!["(no workspace)".to_string()]
-                } else {
-                    labels
-                }
-            }
-            1 => vec![
-                "New workspace".to_string(),
-                "Close current workspace".to_string(),
-                "Rename current workspace".to_string(),
-            ],
-            2 => vec![
-                "Import commands from cheat.sh…".to_string(),
-                "Saved commands (pick & run)".to_string(),
-                "Add command…".to_string(),
-            ],
-            _ => Vec::new(),
-        }
-    }
-
-    /// Dropdown rect `(x, y, w, h)` for group `g`, mirroring `tui-menu`'s
-    /// `render_dropdown`: origin `(group_x, bar_y + 1)`, width
-    /// `max_label + 6` (border + padding), height `items + 2` (border).
-    fn dropdown_rect(&self, group: usize) -> Option<(u16, u16, u16, u16)> {
-        let labels = self.menu_group_labels(group);
-        if labels.is_empty() {
-            return None;
-        }
-        let max_w = labels
+    /// Rect of a dropdown drawn at `(x, y)`, mirroring `tui-menu`: width
+    /// `max_label + 6` (border + padding), height `rows + 2` (border).
+    fn dropdown_rect(x: u16, y: u16, rows: &[MenuRow]) -> (u16, u16, u16, u16) {
+        let max_w = rows
             .iter()
-            .map(|l| l.chars().count() as u16)
+            .map(|r| r.label.chars().count() as u16)
             .max()
             .unwrap_or(0);
-        let w = max_w.saturating_add(6).max(4);
-        let h = labels.len() as u16 + 2;
-        Some((Self::menu_group_start(group), 1, w, h))
+        (x, y, max_w.saturating_add(6), rows.len() as u16 + 2)
     }
 
-    /// Dropdown item under `(col, row)` for the currently open group, if
-    /// any. Only the highlighted group's dropdown is rendered by
-    /// `tui-menu`, so only it is clickable.
-    fn dropdown_hit(&self, col: u16, row: u16) -> Option<(usize, usize)> {
+    /// Row index under `(col, row)` in a dropdown rect.
+    fn row_in((x, y, w, h): (u16, u16, u16, u16), col: u16, row: u16) -> Option<usize> {
+        let inside = col >= x
+            && col < x.saturating_add(w)
+            && row > y
+            && row < y.saturating_add(h).saturating_sub(1);
+        inside.then(|| usize::from(row - y - 1))
+    }
+
+    /// Dropdown row under `(col, row)` as `(group, path)`, where `path` is the
+    /// row index and, inside a submenu, the index in that submenu.
+    fn dropdown_hit(&self, col: u16, row: u16) -> Option<(usize, Vec<usize>)> {
         if !self.menu_open {
             return None;
         }
         let group = self.menu_dropdown_group()?;
-        let (x, y, w, h) = self.dropdown_rect(group)?;
-        if col < x || col >= x.saturating_add(w) {
-            return None;
+        let rows = self.menu_rows().swap_remove(group);
+        let rect = Self::dropdown_rect(Self::menu_group_start(group), 1, &rows);
+        // The open submenu is drawn over its parent, so it is tested first.
+        let highlighted = self.menu.highlight().and_then(|item| item.data.clone())?;
+        if let Some((i, sub)) = rows.iter().enumerate().find(|(_, r)| {
+            !r.children.is_empty()
+                && (r.action == highlighted
+                    || r.children.iter().any(|c| c.action == highlighted))
+        }) {
+            let x = rect.0 + rect.2.saturating_sub(4);
+            let sub_rect = Self::dropdown_rect(x, 2 + i as u16, &sub.children);
+            if let Some(j) = Self::row_in(sub_rect, col, row) {
+                return Some((group, vec![i, j]));
+            }
         }
-        if row < y || row >= y.saturating_add(h) {
-            return None;
-        }
-        // Items live on rows `y+1 .. y+len` (inside the border).
-        let len = self.menu_group_labels(group).len() as u16;
-        if row < y + 1 || row >= y + 1 + len {
-            return None;
-        }
-        Some((group, (row - (y + 1)) as usize))
+        Self::row_in(rect, col, row).map(|i| (group, vec![i]))
     }
 
-    /// Which group's dropdown is currently rendered: derived from the
-    /// highlighted action, since our actions are partitioned by group
-    /// (`Switch` = Workspaces, `New/CloneCurrent/CloseCurrent/RenameCurrent` = Actions,
-    /// the rest = Commands).
+    /// Which group's dropdown is currently rendered: the group holding the
+    /// highlighted row.
     fn menu_dropdown_group(&self) -> Option<usize> {
-        match self.menu.highlight().and_then(|item| item.data.clone()) {
-            Some(WsAction::Switch(_)) => Some(0),
-            Some(
-                WsAction::New
-                | WsAction::CloneCurrent
-                | WsAction::CloseCurrent
-                | WsAction::RenameCurrent,
-            ) => Some(1),
-            Some(WsAction::SavedCommands | WsAction::NewCommand | WsAction::ImportCheat) => Some(2),
-            None => None,
-        }
+        let highlighted = self.menu.highlight().and_then(|item| item.data.clone())?;
+        self.menu_rows().iter().position(|rows| {
+            rows.iter().any(|r| {
+                r.action == highlighted || r.children.iter().any(|c| c.action == highlighted)
+            })
+        })
     }
 
     /// Open the menu on group `g` (bar click): same state as
     /// [`App::open_inbox`] but for an arbitrary group.
     fn open_menu_group(&mut self, group: usize) {
+        self.refresh_profiles();
         self.build_menu();
         self.menu.activate();
         for _ in 0..group.min(Self::MENU_GROUPS.len().saturating_sub(1)) {
@@ -4647,15 +4785,19 @@ impl App {
 
     /// Activate dropdown item `item` in group `group` (mouse click): walk
     /// the highlight down to the row, then select it like Enter would.
-    fn click_dropdown_item(&mut self, group: usize, item: usize) {
+    fn click_dropdown_item(&mut self, group: usize, path: &[usize]) {
         self.build_menu();
         self.menu.activate();
         for _ in 0..group.min(Self::MENU_GROUPS.len().saturating_sub(1)) {
             self.menu.right();
         }
-        self.menu.select();
-        for _ in 0..item {
-            self.menu.down();
+        // Each select enters the next level; the last one activates the row
+        // (or opens it, when it is a submenu).
+        for &index in path {
+            self.menu.select();
+            for _ in 0..index {
+                self.menu.down();
+            }
         }
         self.menu.select();
         let events: Vec<MenuEvent<WsAction>> = self.menu.drain_events().collect();
@@ -4728,8 +4870,8 @@ impl App {
                 return MouseClickOutcome::Ignored;
             }
             if self.menu_open {
-                if let Some((group, item)) = self.dropdown_hit(col, row) {
-                    self.click_dropdown_item(group, item);
+                if let Some((group, path)) = self.dropdown_hit(col, row) {
+                    self.click_dropdown_item(group, &path);
                     return MouseClickOutcome::Menu;
                 }
                 // Click outside the menu dismisses it and focuses the pane

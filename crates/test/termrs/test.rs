@@ -6667,6 +6667,97 @@ mod ipc_tests {
     }
 }
 
+mod profile_tests {
+    use crate::app::{App, WsAction};
+    use crate::keys::Mods;
+    use crate::config::{Config, Startup};
+
+    #[test]
+    fn names_that_escape_the_folder_are_refused() {
+        let dir = std::path::Path::new("p");
+        for bad in ["", "..", ".x", "a/b", "a\\b", "c:x", "q?"] {
+            assert!(crate::profiles::path(dir, bad).is_err(), "{bad:?}");
+        }
+        assert!(crate::profiles::path(dir, "my work").is_ok());
+    }
+
+    #[test]
+    fn save_load_remove_round_trip() {
+        let _guard = crate::pty::lock_pty_tests();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (wake, _rx) = crossbeam_channel::unbounded::<()>();
+        let dir = std::env::temp_dir().join(format!("termrs-test-profile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            source: Some(dir.join("config.toml")),
+            startup: vec![Startup {
+                workspace: String::new(),
+                pane: 1,
+                command: "echo hi".into(),
+                enter: false,
+            }],
+            ..Config::default()
+        };
+        let mut app = App::new(
+            cfg,
+            Some(dir.join("layout.toml")),
+            rt.handle(),
+            &wake,
+            None,
+            None,
+            false,
+        )
+        .expect("app boots");
+        app.new_workspace();
+        app.save_profile("two");
+        assert_eq!(crate::profiles::list(&dir.join("profiles")), ["two"]);
+        let saved = crate::profiles::load(&dir.join("profiles/two.toml")).unwrap();
+        assert_eq!(saved.workspaces.len(), 2);
+        assert_eq!(saved.startup[0].command, "echo hi");
+
+        app.close_current_workspace();
+        assert_eq!(app.workspaces.len(), 1);
+        app.apply_menu_action(WsAction::LoadProfile("two".into()));
+        assert_eq!(app.workspaces.len(), 2, "{}", app.status);
+        assert_eq!(app.current, 0);
+
+        // Click through Profiles > Load > two where the widget draws them.
+        let click_text = |app: &mut App, text: &str| {
+            use ratatui::widgets::StatefulWidget;
+            let area = ratatui::layout::Rect::new(0, 0, 160, 40);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            app.sync_menu();
+            tui_menu::Menu::new().render(area, &mut buf, app.menu_mut());
+            let (x, y) = (0..area.height)
+                .find_map(|y| {
+                    let line: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+                    let at = line.find(text)?;
+                    Some((line[..at].chars().count() as u16, y))
+                })
+                .unwrap_or_else(|| panic!("{text:?} is not drawn"));
+            app.mouse_button(x, y, crate::mouse::MouseButton::Left, true, Mods::empty());
+        };
+        app.close_current_workspace();
+        click_text(&mut app, "Profiles");
+        click_text(&mut app, "Load");
+        click_text(&mut app, "two");
+        assert_eq!(app.workspaces.len(), 2, "{}", app.status);
+        assert!(!app.menu_open);
+
+        app.apply_menu_action(WsAction::RemoveProfile("two".into()));
+        assert!(crate::profiles::list(&dir.join("profiles")).is_empty());
+        for w in &mut app.workspaces {
+            w.kill_all();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        rt.shutdown_background();
+    }
+}
+
 mod mcp_tests {
     #![allow(unused_imports)]
     use crate::mcp::*;

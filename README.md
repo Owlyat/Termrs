@@ -142,6 +142,19 @@ is ignored with `--fast` and `--server`.
 Paths: `layout.toml`, `commands.db`, and `termrs.log` live next to the config
 unless overridden.
 
+## Profiles
+
+Open the menu (`ctrl+o`) and go to **Profiles**:
+
+- **Save profile…** saves every workspace (splits and directories) under a name.
+- **Load** replaces the current workspaces with a saved profile, closing the
+  running shells, and runs the profile's startup commands.
+- **Remove** deletes a saved profile.
+
+Each profile is `profiles/<name>.toml` next to the config. A new profile copies
+the current `[[startup]]` entries (from the config, or from the profile you
+loaded). Edit them in the file; saving over that profile keeps your edits.
+
 ## MCP server (control one pane)
 
 Open the command palette (`ctrl+p`) and choose one of:

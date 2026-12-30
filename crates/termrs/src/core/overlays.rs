@@ -21,6 +21,7 @@ pub enum PromptKind {
     ViewImage,
     AskAi,
     CheatSheet,
+    SaveProfile,
 }
 
 impl PromptKind {
@@ -31,6 +32,7 @@ impl PromptKind {
             PromptKind::AskAi => "ask AI>",
             PromptKind::CheatSheet => "cheat.sh topic>",
             PromptKind::RenamePane => "rename pane>",
+            PromptKind::SaveProfile => "profile name>",
         }
     }
 
@@ -41,6 +43,7 @@ impl PromptKind {
             PromptKind::AskAi => "e.g. list the largest files here",
             PromptKind::CheatSheet => "e.g. tar",
             PromptKind::RenamePane => "e.g coding pane",
+            PromptKind::SaveProfile => "e.g. work",
         }
     }
 }
