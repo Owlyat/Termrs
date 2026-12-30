@@ -11,7 +11,8 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, StatefulWidget, Wrap};
-use tachyonfx::{CellFilter, EffectTimer, Interpolation, fx};
+use tachyonfx::fx::{self, EvolveSymbolSet};
+use tachyonfx::{CellFilter, EffectTimer, Interpolation, Motion};
 use throbber_widgets_tui::Throbber;
 use tui_big_text::{BigText, PixelSize};
 use tui_menu::Menu;
@@ -180,7 +181,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         render_status(frame, app, sa);
     }
     render_selection(frame, app, &rects, focused, theme);
-    fire_pending_fx(app, &rects);
+    fire_pending_fx(app, &rects, main);
 
     // Modal scrollback overlay (full history of focused pane).
     if app.scrollback_mut().is_some() {
@@ -874,51 +875,141 @@ fn push_marked_text(
     }
 }
 
-/// Fire queued split/focus/close transitions against computed layout rects.
-/// Effect name + duration come from `[fx]`; disabled/unknown/zero means no
-/// effect (the pane still appears or is removed as usual).
-fn fire_pending_fx(app: &mut App, rects: &[(usize, Rect)]) {
+/// Fire queued transitions against computed layout rects. A workspace switch
+/// plays on the whole pane area `main`, the others on their pane. Effects come
+/// from `[fx]`; disabled/unknown/zero means no effect.
+fn fire_pending_fx(app: &mut App, rects: &[(usize, Rect)], main: Rect) {
+    let theme = app.theme_colors();
     for pend in app.drain_fx() {
-        let Some(rect) = rects.iter().find(|(id, _)| *id == pend.pane).map(|(_, r)| *r) else {
-            continue;
+        let pane = rects.iter().find(|(id, _)| *id == pend.pane).map(|(_, r)| *r);
+        let rect = match pend.kind {
+            FxKind::Workspace => Some(main),
+            _ => pane,
         };
-        let Some(effect) = build_fx(pend.kind, &app.config.fx, rect) else {
-            continue;
-        };
-        app.effects.add_effect(effect);
+        let Some(rect) = rect else { continue };
+        for effect in build_fx(pend.kind, &app.config.fx, theme, rect) {
+            app.effects.add_effect(effect);
+        }
     }
 }
 
-/// Build one transition effect. `fade` is direction-aware: fade-in for fresh
-/// and focus (from white), fade-out for close (to black).
+/// Build the effects for one transition: the content effect plus, with
+/// `[fx] border`, a border glow. `fade` is direction-aware: fade-in for
+/// fresh/focus (from white), fade-out for close (to black).
 fn build_fx(
     kind: FxKind,
-    fx: &crate::config::FxConfig,
+    cfg: &crate::config::FxConfig,
+    theme: crate::config::ThemeColors,
     rect: Rect,
-) -> Option<tachyonfx::Effect> {
-    let (name, ms) = fx.resolve(kind)?;
-    // Skip pane chrome: transitions apply to text cells inside borders.
-    let filter = CellFilter::AllOf(vec![
-        CellFilter::Inner(Margin::new(1, 1)),
-        CellFilter::Text,
-    ]);
-    let effect = match (kind, name.as_str()) {
-        (_, "dissolve") => {
-            fx::dissolve(EffectTimer::from_ms(ms, Interpolation::QuadOut)).with_filter(filter)
+) -> Vec<tachyonfx::Effect> {
+    let Some((name, ms)) = cfg.resolve(kind) else {
+        return Vec::new();
+    };
+    let rgb = |[r, g, b]: [u8; 3]| Color::Rgb(r, g, b);
+    let accent = theme.accent.map(rgb).unwrap_or(Color::Yellow);
+    let bg = rgb(theme.bg);
+    let closing = kind == FxKind::Close;
+    // A workspace holds several panes, so its effect covers borders too.
+    let margin = Margin::new(1, 1);
+    let inner = if kind == FxKind::Workspace {
+        CellFilter::All
+    } else {
+        CellFilter::Inner(margin)
+    };
+    // Color and dissolve effects touch text only; the moving ones also need
+    // the blank cells.
+    let text = CellFilter::AllOf(vec![inner.clone(), CellFilter::Text]);
+    let timer = EffectTimer::from_ms(ms, Interpolation::QuadOut);
+    let content = match name.as_str() {
+        "dissolve" => fx::dissolve(timer).with_filter(text),
+        "fade" if closing => fx::fade_to_fg(Color::Black, timer).with_filter(text),
+        "fade" => fx::fade_from_fg(Color::White, timer).with_filter(text),
+        "flash" => fx::fade_from_fg(accent, timer).with_filter(text),
+        "coalesce" if closing => fx::dissolve(timer).with_filter(text),
+        "coalesce" => fx::coalesce(timer).with_filter(text),
+        "sweep" if closing => {
+            fx::sweep_out(Motion::LeftToRight, 12, 4, bg, timer).with_filter(inner)
         }
-        (FxKind::Close, "fade") => {
-            fx::fade_to_fg(Color::Black, (ms, Interpolation::SineIn)).with_filter(filter)
+        "sweep" => fx::sweep_in(Motion::LeftToRight, 12, 4, bg, timer).with_filter(inner),
+        "slide" if closing => {
+            fx::slide_out(Motion::UpToDown, 8, 3, bg, timer).with_filter(inner)
         }
-        (_, "fade") => {
-            fx::fade_from_fg(Color::White, (ms, Interpolation::SineIn)).with_filter(filter)
+        "slide" => fx::slide_in(Motion::UpToDown, 8, 3, bg, timer).with_filter(inner),
+        "evolve" if closing => {
+            fx::evolve_from(EvolveSymbolSet::Shaded, timer).with_filter(inner)
         }
-        (_, "flash") => {
-            fx::fade_from_fg(Color::Yellow, (ms, Interpolation::SineIn)).with_filter(filter)
-        }
-        _ => return None,
+        "evolve" => fx::evolve_into(EvolveSymbolSet::Shaded, timer).with_filter(inner),
+        // A full turn of the hue wheel, ending on the original colors.
+        "rainbow" => fx::hsl_shift_fg([360.0, 0.0, 0.0], timer).with_filter(text),
+        // Covers the frame too, so it needs no separate border glow.
+        "metalheart" => return vec![metalheart(ms, closing, bg).with_area(rect)],
+        _ => return Vec::new(),
+    };
+    let mut effects = vec![content.with_area(rect)];
+    if cfg.border && kind != FxKind::Workspace {
+        let glow = if closing {
+            fx::fade_to_fg(bg, timer)
+        } else {
+            fx::sweep_in(Motion::LeftToRight, 10, 0, accent, timer)
+        };
+        effects.push(
+            glow.with_filter(CellFilter::Outer(margin))
+                .with_area(rect),
+        );
     }
-    .with_area(rect);
-    Some(effect)
+    effects
+}
+
+/// Y2K chrome transition: a slanted scan front of flickering ASCII machine
+/// noise crosses the area, white-hot at its edge and cooling to steel blue.
+/// It reveals the content behind it, or with `closing` erases it.
+pub(crate) fn metalheart(ms: u32, closing: bool, bg: Color) -> tachyonfx::Effect {
+    const GLYPHS: [char; 24] = [
+        '╳', '┼', '╋', '◢', '◣', '▓', '▒', '░', '/', '\\', '<', '>', '[', ']', '0', '1', 'Δ', 'Ξ',
+        '¤', '×', '+', ':', '#', '=',
+    ];
+    // Chrome ramp, from the leading edge to the tail.
+    const CHROME: [Color; 5] = [
+        Color::Rgb(0xff, 0xff, 0xff),
+        Color::Rgb(0xc8, 0xf4, 0xff),
+        Color::Rgb(0xa9, 0xb8, 0xc8),
+        Color::Rgb(0x4f, 0x8f, 0xd0),
+        Color::Rgb(0x2a, 0x3f, 0x66),
+    ];
+    // Width of the noise front and the most a cell lags, as area fractions.
+    const BAND: f32 = 0.3;
+    const JITTER: f32 = 0.12;
+
+    fn hash(x: u16, y: u16, seed: u32) -> u32 {
+        let mut h = (u32::from(x) << 16 | u32::from(y)) ^ seed.wrapping_mul(0x9e37_79b9);
+        h = (h ^ (h >> 16)).wrapping_mul(0x45d9_f3b5);
+        h = (h ^ (h >> 16)).wrapping_mul(0x45d9_f3b5);
+        h ^ (h >> 16)
+    }
+
+    let timer = EffectTimer::from_ms(ms, Interpolation::Linear);
+    fx::effect_fn((), timer, move |_, ctx, cells| {
+        let (area, alpha) = (ctx.area, ctx.alpha());
+        let head = alpha * (1.0 + BAND + JITTER);
+        // Rows count double: a cell is about twice as tall as it is wide.
+        let span = (f32::from(area.width) + 2.0 * f32::from(area.height)).max(1.0);
+        let frame = (alpha * 16.0) as u32;
+        for (pos, cell) in cells {
+            let (x, y) = (pos.x - area.x, pos.y - area.y);
+            let lag = (hash(x, y, 0) % 1000) as f32 / 1000.0 * JITTER;
+            let depth = head - (f32::from(x) + 2.0 * f32::from(y)) / span - lag;
+            if (0.0..BAND).contains(&depth) {
+                let noise = hash(x, y, frame + 1);
+                let step = (depth / BAND * CHROME.len() as f32) as usize;
+                cell.set_char(GLYPHS[noise as usize % GLYPHS.len()]);
+                cell.set_fg(CHROME[step.min(CHROME.len() - 1)]);
+                cell.set_bg(bg);
+            } else if (depth < 0.0) != closing {
+                cell.set_char(' ');
+                cell.set_bg(bg);
+            }
+        }
+    })
 }
 
 /// Recursively split area per tree, honouring each split's ratio.

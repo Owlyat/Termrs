@@ -120,7 +120,10 @@ The config is TOML. Important sections:
 - `[ai]` — the AI CLI `command`, its `prompt`, `use_command_db`, and `timeout_s`.
 - `[commands]` — saved-command database path (`db`).
 - `[share]` — `page_url`, `allow_control`, and `code_len`.
-- `[fx]`, `[mouse]`, `[pane]` — animation, mouse, and pane tuning.
+- `[fx]` — transitions for `open`, `close`, `focus` and `workspace`, each with a
+  `_ms` duration (0 = off): `dissolve`, `fade`, `flash`, `coalesce`, `sweep`,
+  `slide`, `evolve`, `rainbow`, `metalheart` (Y2K chrome ASCII) or `none`. `border = false` drops the border glow.
+- `[mouse]`, `[pane]` — mouse and pane tuning.
 - `[[macros]]` — typed-text macros.
 
 Paths: `layout.toml`, `commands.db`, and `termrs.log` live next to the config

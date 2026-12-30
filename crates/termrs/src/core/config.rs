@@ -259,10 +259,12 @@ pub enum FxKind {
     Focus,
     /// Pane is closing (plays on its rect before removal).
     Close,
+    /// Another workspace comes into view (plays on the whole pane area).
+    Workspace,
 }
 
 /// Graphic transitions (`tachyonfx`). Effect names are `dissolve`, `fade`,
-/// `flash` or `none`. `fade` is direction-aware: fade-in for fresh/focus,
+/// `flash`, `coalesce`, `sweep`, `slide`, `evolve`, `rainbow`, `metalheart` or `none`. `fade` is direction-aware: fade-in for fresh/focus,
 /// fade-out for close. Durations are milliseconds (0 disables that effect).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FxConfig {
@@ -281,6 +283,13 @@ pub struct FxConfig {
     pub focus: String,
     #[serde(default = "fx_focus_ms")]
     pub focus_ms: u32,
+    #[serde(default = "fx_workspace")]
+    pub workspace: String,
+    #[serde(default = "fx_workspace_ms")]
+    pub workspace_ms: u32,
+    /// Also light up the pane border in the accent color during a transition.
+    #[serde(default = "default_true")]
+    pub border: bool,
 }
 
 fn default_true() -> bool {
@@ -288,7 +297,7 @@ fn default_true() -> bool {
 }
 
 fn fx_open() -> String {
-    "dissolve".into()
+    "metalheart".into()
 }
 
 fn fx_open_ms() -> u32 {
@@ -311,6 +320,14 @@ fn fx_focus_ms() -> u32 {
     300
 }
 
+fn fx_workspace() -> String {
+    "metalheart".into()
+}
+
+fn fx_workspace_ms() -> u32 {
+    350
+}
+
 impl Default for FxConfig {
     fn default() -> Self {
         Self {
@@ -321,6 +338,9 @@ impl Default for FxConfig {
             close_ms: fx_close_ms(),
             focus: fx_focus(),
             focus_ms: fx_focus_ms(),
+            workspace: fx_workspace(),
+            workspace_ms: fx_workspace_ms(),
+            border: default_true(),
         }
     }
 }
@@ -336,9 +356,13 @@ impl FxConfig {
             FxKind::Fresh => (&self.open, self.open_ms),
             FxKind::Close => (&self.close, self.close_ms),
             FxKind::Focus => (&self.focus, self.focus_ms),
+            FxKind::Workspace => (&self.workspace, self.workspace_ms),
         };
         let name = name.trim().to_lowercase();
-        if !matches!(name.as_str(), "dissolve" | "fade" | "flash") {
+        if !matches!(
+            name.as_str(),
+            "dissolve" | "fade" | "flash" | "coalesce" | "sweep" | "slide" | "evolve" | "rainbow" | "metalheart"
+        ) {
             return None;
         }
         let ms = ms.clamp(0, 2000);

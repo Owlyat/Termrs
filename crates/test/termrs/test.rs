@@ -3466,9 +3466,10 @@ mod config_tests {
             assert!(cfg.window.decorations);
             assert!(cfg.window.background_image.is_empty());
             assert!(cfg.fx.enabled);
-            assert_eq!(cfg.fx.resolve(FxKind::Fresh), Some(("dissolve".into(), 450)));
+            assert_eq!(cfg.fx.resolve(FxKind::Fresh), Some(("metalheart".into(), 450)));
             assert_eq!(cfg.fx.resolve(FxKind::Close), Some(("dissolve".into(), 350)));
             assert_eq!(cfg.fx.resolve(FxKind::Focus), Some(("flash".into(), 300)));
+            assert_eq!(cfg.fx.resolve(FxKind::Workspace), Some(("metalheart".into(), 350)));
             assert_eq!(cfg.ai.timeout_s, 60);
             assert_eq!(cfg.keys.pane_zoom, vec!["ctrl+shift+z".to_string()]);
             assert!(cfg.mouse.enabled);
@@ -5393,6 +5394,20 @@ mod ui_tests {
 
         fn area() -> Rect {
             Rect::new(0, 0, 200, 60)
+        }
+
+        /// The chrome front leaves no trace once it has passed, and blanks
+        /// everything when closing.
+        #[test]
+        fn metalheart_ends_clean() {
+            let rect = Rect::new(0, 0, 30, 8);
+            let original = ratatui::buffer::Buffer::filled(rect, ratatui::buffer::Cell::new("a"));
+            for (closing, expected) in [(false, "a"), (true, " ")] {
+                let mut buf = original.clone();
+                let mut effect = metalheart(100, closing, Color::Black).with_area(rect);
+                effect.process(tachyonfx::Duration::from_millis(100), &mut buf, rect);
+                assert!(buf.content.iter().all(|c| c.symbol() == expected));
+            }
         }
 
         /// Pixel aspect of the fitted inner rect, for assertions.

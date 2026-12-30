@@ -5225,7 +5225,7 @@ impl App {
         self.current = i;
         let id = self.ws().focused;
         self.ws_mut().mark_seen();
-        self.queue_fx(id, FxKind::Focus);
+        self.queue_fx(id, FxKind::Workspace);
     }
 
     /// Switch relatively (wraps around).
