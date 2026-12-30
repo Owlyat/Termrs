@@ -32,6 +32,43 @@ mod app_tests {
             }
         }
 
+        /// `--fast` boots one pane and leaves the saved layout alone.
+        #[test]
+        fn fast_boot_ignores_saved_layout() {
+            let _guard = crate::pty::lock_pty_tests();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (wake, _rx) = crossbeam_channel::unbounded::<()>();
+            let text = "[[workspaces]]\nname = \"a\"\ntree = \"Pane\"\n\
+                        [[workspaces]]\nname = \"b\"\ntree = \"Pane\"\n";
+            let mut config = Config::default();
+            // The default layout path sits next to the config source.
+            let dir = unique_temp_path("fast-dir");
+            std::fs::create_dir_all(&dir).unwrap();
+            config.source = Some(dir.join("config.toml"));
+            std::fs::write(config.layout_path(), text).unwrap();
+
+            let mut app = App::new_with_initial(
+                config.clone(),
+                None,
+                rt.handle(),
+                &wake,
+                None,
+                None,
+                false,
+                true,
+                None,
+            )
+            .expect("app boots");
+            assert_eq!(app.ws().name, "main");
+            assert_eq!(app.ws().leaf_ids().len(), 1);
+            app.save_layout().expect("save works");
+            assert_eq!(std::fs::read_to_string(config.layout_path()).unwrap(), text);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
         /// Closing a pane keeps it in the tree with a Close transition queued,
         /// then removes it once the effect deadline passes.
         #[test]

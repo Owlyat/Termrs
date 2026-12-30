@@ -115,6 +115,8 @@ pub struct TermrsWindow {
     http_server: Option<crate::server::HttpServerHandle>,
     /// Address for the HTTP server (from --server flag).
     server_addr: Option<String>,
+    /// `--fast`: one shell, saved workspaces neither loaded nor overwritten.
+    fast: bool,
     /// Command to type into the first shell (leftover CLI arguments).
     initial_command: Option<String>,
     /// When the last window/user event arrived (drives the idle poll cadence).
@@ -133,13 +135,14 @@ pub fn run(
     layout_path: Option<std::path::PathBuf>,
     server_addr: Option<&str>,
     initial_command: Option<String>,
+    fast: bool,
 ) -> Result<(), String> {
-    run_inner(config, layout_path, false, server_addr, initial_command)
+    run_inner(config, layout_path, false, server_addr, initial_command, fast)
 }
 
 /// Boot the window, render one frame, then exit. For smoke tests / CI.
-pub fn run_selftest(config: Config) -> Result<(), String> {
-    run_inner(config, None, true, None, None)
+pub fn run_selftest(config: Config, fast: bool) -> Result<(), String> {
+    run_inner(config, None, true, None, None, fast)
 }
 
 /// Shared event-loop driver for normal and self-test runs.
@@ -153,6 +156,7 @@ fn run_inner(
     selftest: bool,
     server_addr: Option<&str>,
     initial_command: Option<String>,
+    fast: bool,
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -166,6 +170,7 @@ fn run_inner(
         TermrsWindow::with_selftest(config, layout_path, selftest, rt.handle().clone());
     handler.server_addr = server_addr.map(|s| s.to_string());
     handler.initial_command = initial_command;
+    handler.fast = fast;
     handler.proxy = Some(event_loop.create_proxy());
     event_loop
         .run_app(&mut handler)
@@ -223,6 +228,7 @@ impl TermrsWindow {
             current_backdrop: None,
             http_server: None,
             server_addr: None,
+            fast: false,
             initial_command: None,
             last_active: Instant::now(),
             wheel_accum: 0.0,
@@ -236,7 +242,6 @@ impl TermrsWindow {
             .as_ref()
             .ok_or("font set missing: init did not load fonts")?;
         let font = Font::new(set.primary).ok_or("font could not be parsed")?;
-        let fallbacks: Vec<Font> = set.fallbacks.iter().filter_map(|b| Font::new(b)).collect();
 
         let size = window.inner_size();
         // `max(1)` makes zero impossible; `MIN` (1) is the graceful fallback
@@ -257,7 +262,19 @@ impl TermrsWindow {
         // Forcing it into `regular` (regardless of its italic/bold flags)
         // makes the picked font actually render; `select_font` stops at the
         // first full-coverage candidate, i.e. this one for normal text.
-        let backend = pollster::block_on(
+        // Initializing Vulkan next to DX12 costs about a quarter second on
+        // Windows, so DX12 is tried alone first. Elsewhere PRIMARY keeps
+        // Vulkan on Linux and Metal on macOS. GL/EGL is always skipped: on X11
+        // without DRI3, Mesa probes EGL, warns and falls back anyway.
+        use ratatui_wgpu::wgpu::Backends;
+        let attempts: &[Backends] = if cfg!(windows) {
+            &[Backends::DX12, Backends::PRIMARY]
+        } else {
+            &[Backends::PRIMARY]
+        };
+        let build = |backends: Backends| {
+            let fallbacks: Vec<Font> = set.fallbacks.iter().filter_map(|b| Font::new(b)).collect();
+            pollster::block_on(
             Builder::from_font_and_user_data(
                 font.clone(),
                 ProcessorUserData {
@@ -266,15 +283,11 @@ impl TermrsWindow {
                     bg: theme.bg,
                 },
             )
-            .with_regular_fonts([font])
+            .with_regular_fonts([font.clone()])
             .with_fonts(fallbacks)
-            // Skip the GL/EGL backend: on X11 without DRI3 Mesa probes EGL,
-            // prints "MESA-EGL: warning: DRI3 error: Could not get DRI3
-            // device" and then falls back anyway. PRIMARY keeps Vulkan on
-            // Linux, DX12/Metal elsewhere.
             .with_instance(ratatui_wgpu::wgpu::Instance::new(
                 ratatui_wgpu::wgpu::InstanceDescriptor {
-                    backends: ratatui_wgpu::wgpu::Backends::PRIMARY,
+                    backends,
                     ..ratatui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle()
                 },
             ))
@@ -291,8 +304,17 @@ impl TermrsWindow {
                 theme.bg[2],
             ))
             .build_with_target(window.clone()),
-        )
-        .map_err(|e| format!("wgpu backend: {e}"))?;
+            )
+        };
+        let mut built = Err("no GPU backend to try".to_string());
+        for &backends in attempts {
+            built = build(backends).map_err(|e| format!("wgpu backend: {e}"));
+            match &built {
+                Ok(_) => break,
+                Err(e) => log::warn!("{backends:?}: {e}"),
+            }
+        }
+        let backend = built?;
         Terminal::new(backend).map_err(|e| format!("terminal: {e}"))
     }
 
@@ -540,6 +562,7 @@ impl TermrsWindow {
             Some(ipc),
             http_server,
             server_mode,
+            self.fast,
             self.initial_command.clone(),
         )?;
         // Share one braille dot buffer between the UI (writer) and the GPU

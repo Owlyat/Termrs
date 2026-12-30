@@ -71,6 +71,7 @@ termrs --print-default-config
 | `-c, --config <PATH>` | Use this `config.toml` instead of the default search. |
 | `--layout <PATH>` | Use this layout file (default: `layout.toml` next to the config). |
 | `--print-default-config` | Print the default config and exit. |
+| `--fast [DIR\|COMMAND]` | One shell only; saved workspaces are neither loaded nor overwritten. |
 | `--selftest` | Boot the window, draw one frame, exit (smoke test). |
 | `--debug` | Write `termrs.log` next to the config. |
 | `--debug-dir <DIR>` | Write the log there instead; implies debug logging. |

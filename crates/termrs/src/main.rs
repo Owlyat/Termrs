@@ -117,6 +117,10 @@ struct Cli {
     /// Print the default config.toml and exit.
     #[arg(long)]
     print_default_config: bool,
+    /// Open one shell only: saved workspaces are neither loaded nor
+    /// overwritten.
+    #[arg(long, conflicts_with = "layout")]
+    fast: bool,
     /// Boot the window, render one frame, then exit.
     #[arg(long)]
     selftest: bool,
@@ -201,6 +205,9 @@ fn main() -> std::process::ExitCode {
                 args.push("--debug-dir".into());
                 args.push(dir.to_string_lossy().to_string());
             }
+            if cli.fast {
+                args.push("--fast".into());
+            }
             args.push("--master".into());
             const DETACHED_PROCESS: u32 = 0x0000_0008;
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -231,9 +238,15 @@ fn main() -> std::process::ExitCode {
         }
     };
     let result = if cli.selftest {
-        window::run_selftest(cfg)
+        window::run_selftest(cfg, cli.fast)
     } else {
-        window::run(cfg, cli.layout, cli.server.as_deref(), initial_command)
+        window::run(
+            cfg,
+            cli.layout,
+            cli.server.as_deref(),
+            initial_command,
+            cli.fast,
+        )
     };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

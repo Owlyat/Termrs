@@ -1030,6 +1030,7 @@ impl App {
             ipc,
             http_server,
             server_mode,
+            false,
             None,
         )
     }
@@ -1044,16 +1045,20 @@ impl App {
         ipc: Option<crate::ipc::IpcServer>,
         http_server: Option<crate::server::HttpServerHandle>,
         server_mode: bool,
+        fast: bool,
         initial_command: Option<String>,
     ) -> Result<Self, String> {
         // Server mode (--server) is an isolated remote-control session: it
         // must neither load nor overwrite the user's layout.toml. It boots
         // a fresh "main" workspace and persists to a temp file instead,
         // unless an explicit --layout override was given.
-        let layout_path = match (server_mode, layout_override) {
-            (true, Some(p)) => p,
-            (true, None) => std::env::temp_dir().join("termrs-server-layout.toml"),
-            (false, opt) => opt.unwrap_or_else(|| config.layout_path()),
+        // `--fast` is isolated the same way: saving from its single pane must
+        // not replace the user's workspaces.
+        let layout_path = match layout_override {
+            Some(p) => p,
+            None if server_mode => std::env::temp_dir().join("termrs-server-layout.toml"),
+            None if fast => std::env::temp_dir().join("termrs-fast-layout.toml"),
+            None => config.layout_path(),
         };
         let shell = config.general.shell.clone();
         let scrollback = config.general.scrollback;
@@ -1070,7 +1075,7 @@ impl App {
             }
         };
 
-        let workspaces = if server_mode {
+        let workspaces = if server_mode || fast {
             Workspace::new("main".into(), &shell, scrollback, rt, wake, &env)
                 .map(|w| vec![w])
                 .unwrap_or_default()
