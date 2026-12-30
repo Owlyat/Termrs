@@ -6175,6 +6175,7 @@ dependencies = [
  "toml",
  "tui-big-text",
  "tui-menu",
+ "tui-rgb-picker",
  "tui-scrollview",
  "tui-term",
  "unicode-width",
@@ -6724,6 +6725,15 @@ checksum = "d6d7f10ff29b3543148afcaba50642850082840adc4e8169c7f2c9d2bcdba3b6"
 dependencies = [
  "ratatui-core",
  "ratatui-widgets",
+]
+
+[[package]]
+name = "tui-rgb-picker"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65a93bfde8ca9130ca7d776f80b1cb49e00c6bbcd386bf4920c18a860211adc4"
+dependencies = [
+ "ratatui",
 ]
 
 [[package]]

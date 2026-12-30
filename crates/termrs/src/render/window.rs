@@ -253,7 +253,12 @@ impl TermrsWindow {
         let width = NonZeroU32::new(size.width.max(1)).unwrap_or(NonZeroU32::MIN);
         let height = NonZeroU32::new(size.height.max(1)).unwrap_or(NonZeroU32::MIN);
 
-        let theme = self.config.theme.resolve();
+        // The app's config is current; this host's mirror of it lags a frame.
+        let theme = self
+            .app
+            .as_ref()
+            .map(|a| a.config.theme.resolve())
+            .unwrap_or_else(|| self.config.theme.resolve());
         let clear = [
             theme.bg[0] as f64,
             theme.bg[1] as f64,
@@ -586,10 +591,10 @@ impl TermrsWindow {
         let (raw_tx, raw_rx) = unbounded::<RawInput>();
         self.rt.spawn_blocking(move || {
             while let Ok(raw) = raw_rx.recv() {
-                if let Some(press) = keys::from_winit(&raw.event, raw.mods) {
-                    if proxy.send_event(AppEvent::Key(press)).is_err() {
-                        break;
-                    }
+                if let Some(press) = keys::from_winit(&raw.event, raw.mods)
+                    && proxy.send_event(AppEvent::Key(press)).is_err()
+                {
+                    break;
                 }
             }
         });

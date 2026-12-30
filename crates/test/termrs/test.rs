@@ -6777,6 +6777,119 @@ mod profile_tests {
     }
 }
 
+mod theme_picker_tests {
+    use crate::config::Theme;
+    use crate::keys::{Key, KeyKind, KeyPress, Mods};
+    use crate::theme_picker::{ThemeAction, ThemePicker};
+
+    fn press(p: &mut ThemePicker, key: Key, mods: Mods) -> ThemeAction {
+        p.handle_key(&KeyPress {
+            key,
+            mods,
+            text: None,
+            kind: KeyKind::Press,
+        })
+    }
+
+    #[test]
+    fn only_edited_colors_change() {
+        let mut theme = Theme {
+            foreground: "#ABCDEF".into(),
+            accent: "#102030".into(),
+            ..Theme::default()
+        };
+        let mut p = ThemePicker::new(theme.resolve());
+        press(&mut p, Key::Tab, Mods::empty()); // background #101014
+        press(&mut p, Key::Right, Mods::SHIFT);
+        press(&mut p, Key::Tab, Mods::empty());
+        press(&mut p, Key::Tab, Mods::empty()); // accent
+        press(&mut p, Key::Delete, Mods::empty());
+        assert_eq!(press(&mut p, Key::Enter, Mods::empty()), ThemeAction::Save);
+        p.apply(&mut theme);
+        assert_eq!(theme.foreground, "#ABCDEF");
+        assert_eq!(theme.background, "#201014");
+        assert_eq!(theme.cursor, "");
+        assert_eq!(theme.accent, "");
+    }
+
+    #[test]
+    fn palette_to_saved_config() {
+        let _guard = crate::pty::lock_pty_tests();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (wake, _rx) = crossbeam_channel::unbounded::<()>();
+        let dir = std::env::temp_dir().join(format!("termrs-test-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[theme]\n# keep me\nforeground = \"#000000\"\n").unwrap();
+        let cfg = crate::config::Config {
+            source: Some(path.clone()),
+            ..Default::default()
+        };
+        let mut app = crate::app::App::new(
+            cfg,
+            Some(dir.join("layout.toml")),
+            rt.handle(),
+            &wake,
+            None,
+            None,
+            false,
+        )
+        .expect("app boots");
+        let send = |app: &mut crate::app::App, key, mods| {
+            app.handle_key(KeyPress {
+                key,
+                mods,
+                text: None,
+                kind: KeyKind::Press,
+            });
+        };
+        send(&mut app, Key::Char('p'), Mods::CONTROL);
+        for c in "theme".chars() {
+            send(&mut app, Key::Char(c), Mods::empty());
+        }
+        send(&mut app, Key::Enter, Mods::empty());
+        assert!(app.theme_picker.is_some(), "palette opens the picker");
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let drawn: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for text in ["foreground", "accent", "auto", "sample text"] {
+            assert!(drawn.contains(text), "{text:?} is not drawn");
+        }
+
+        send(&mut app, Key::Right, Mods::SHIFT);
+        send(&mut app, Key::Enter, Mods::empty());
+        assert!(app.theme_picker.is_none());
+        assert_eq!(app.theme_colors().fg, [0xec, 0xdc, 0xdc]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# keep me"), "{saved}");
+        assert!(saved.contains("foreground = \"#ecdcdc\""), "{saved}");
+        for w in &mut app.workspaces {
+            w.kill_all();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn set_key_edits_the_named_section() {
+        let text = "[general]\ncursor = 1\n[theme]\n# cursor = 2\n";
+        let out = crate::config::set_key(text, "theme", "cursor", "\"#fff\"");
+        assert_eq!(out, "[general]\ncursor = 1\n[theme]\ncursor = \"#fff\"\n# cursor = 2\n");
+    }
+}
+
 mod mcp_tests {
     #![allow(unused_imports)]
     use crate::mcp::*;

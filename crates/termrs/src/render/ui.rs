@@ -169,6 +169,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     render_command_picker(frame, app, area);
     render_cheat_picker(frame, app, area);
     render_font_picker(frame, app, area);
+    render_theme_picker(frame, app, area);
     render_command_form(frame, app, area);
     render_command_args(frame, app, area);
     if app.env_editor_mut().is_some() {
@@ -1260,6 +1261,74 @@ fn render_cheat_picker(frame: &mut Frame, app: &mut App, area: Rect) {
 
 /// Font picker (palette "Change font..."): installed fonts, fuzzy filter,
 /// Enter applies the highlighted one (updates `[general] font` live).
+/// Theme color editor: the four colors, sliders for the selected one and a
+/// sample, since the terminal itself changes only on save.
+fn render_theme_picker(frame: &mut Frame, app: &mut App, area: Rect) {
+    use crate::theme_picker::FIELDS;
+    let border = accent_or(app, Color::Cyan);
+    let Some(p) = app.theme_picker.as_ref() else {
+        return;
+    };
+    let title = " theme (tab: color, enter save, esc cancel) ";
+    let inner = popup_inner(frame, area, 60, 70, title, border);
+    let rows = Layout::vertical([
+        Constraint::Length(FIELDS.len() as u16 + 1),
+        Constraint::Length(8),
+        Constraint::Min(0),
+    ])
+    .split(inner);
+    let rgb = |i: usize| {
+        let [r, g, b] = p.rgb(i);
+        Color::Rgb(r, g, b)
+    };
+
+    let list: Vec<Line> = FIELDS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let (swatch, value) = if p.set[i] {
+                (Style::default().bg(rgb(i)), p.pickers[i].hex())
+            } else {
+                (Style::default(), "auto".to_string())
+            };
+            let (marker, style) = if i == p.field {
+                (">", Style::default().add_modifier(Modifier::BOLD))
+            } else {
+                (" ", Style::default())
+            };
+            Line::from(vec![
+                Span::styled(format!("{marker} {name:<12}"), style),
+                Span::styled("    ", swatch),
+                Span::styled(format!(" {value}"), style),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(list), rows[0]);
+
+    let style = tui_rgb_picker::ColorPickerStyle::default();
+    let labels = tui_rgb_picker::ColorPickerLabels {
+        hint: Some("up/down channel, left/right 1, shift 16, type a value, del auto"),
+        ..Default::default()
+    };
+    frame.render_widget(p.pickers[p.field].widget(&style, &labels), rows[1]);
+
+    let cursor = if p.set[2] { rgb(2) } else { rgb(0) };
+    let accent = if p.set[3] { rgb(3) } else { Color::Yellow };
+    let sample = Paragraph::new(Line::from(vec![
+        Span::raw(" $ echo sample text "),
+        Span::styled(" ", Style::default().bg(cursor)),
+    ]))
+    .style(Style::default().fg(rgb(0)).bg(rgb(1)))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" sample ")
+            .border_style(Style::default().fg(accent)),
+    );
+    let height = rows[2].height.min(3);
+    frame.render_widget(sample, Rect { height, ..rows[2] });
+}
+
 fn render_font_picker(frame: &mut Frame, app: &mut App, area: Rect) {
     let accent = accent_or(app, Color::Cyan);
     let preview_loading = app.font_preview_loading();

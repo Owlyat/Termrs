@@ -30,6 +30,8 @@ mod overlays;
 mod workspace;
 #[path = "core/layout.rs"]
 mod layout;
+#[path = "core/theme_picker.rs"]
+mod theme_picker;
 #[path = "core/profiles.rs"]
 mod profiles;
 #[path = "core/config.rs"]

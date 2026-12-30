@@ -142,6 +142,14 @@ is ignored with `--fast` and `--server`.
 Paths: `layout.toml`, `commands.db`, and `termrs.log` live next to the config
 unless overridden.
 
+## Theme colors
+
+Choose **Edit theme colors...** in the command palette (`ctrl+p`). `tab` picks
+foreground, background, cursor or accent; `up`/`down` picks a channel;
+`left`/`right` changes it (with `shift`, by 16); `del` returns the cursor or
+accent to automatic. `enter` applies and writes `[theme]` in the config,
+`esc` discards.
+
 ## Profiles
 
 Open the menu (`ctrl+o`) and go to **Profiles**:

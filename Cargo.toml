@@ -37,6 +37,7 @@ ratatui-textarea = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 tui-big-text = "0.8"
 tui-menu = "0.3"
+tui-rgb-picker = "0.1"
 tui-scrollview = "0.6"
 vt100 = "0.16"
 serde = { version = "1", features = ["derive"] }

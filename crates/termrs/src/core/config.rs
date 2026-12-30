@@ -924,6 +924,27 @@ impl Config {
         Ok(path.clone())
     }
 
+    /// Persist the `[theme]` colors, editing only their lines.
+    pub fn write_theme_settings(&self) -> Result<PathBuf, String> {
+        let Some(path) = self.source.as_ref() else {
+            return Err("no config file loaded (use -c <path>)".into());
+        };
+        let mut text = std::fs::read_to_string(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let t = &self.theme;
+        for (key, value) in [
+            ("foreground", &t.foreground),
+            ("background", &t.background),
+            ("cursor", &t.cursor),
+            ("accent", &t.accent),
+        ] {
+            let value = toml::Value::String(value.clone()).to_string();
+            text = set_key(&text, "theme", key, &value);
+        }
+        write_atomic(path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok(path.clone())
+    }
+
     /// Bring hand-edited values into the ranges the renderer can handle.
     fn normalize(&mut self) {
         let g = &mut self.general;
@@ -1100,15 +1121,19 @@ pub fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<(
     Ok(())
 }
 
-/// Whether a trimmed TOML line is the `[general]` table header, tolerating a
-/// trailing comment (`[general] # main settings`).
+#[cfg(test)]
 pub(crate) fn is_general_header(t: &str) -> bool {
+    is_header(t, "general")
+}
+
+/// True when trimmed line `t` is the `[section]` header.
+fn is_header(t: &str, section: &str) -> bool {
     let Some(rest) = t.strip_prefix('[') else {
         return false;
     };
     match rest.split_once(']') {
         Some((name, tail)) => {
-            name.trim() == "general" && (tail.trim().is_empty() || tail.trim_start().starts_with('#'))
+            name.trim() == section && (tail.trim().is_empty() || tail.trim_start().starts_with('#'))
         }
         None => false,
     }
@@ -1119,6 +1144,11 @@ pub(crate) fn is_general_header(t: &str) -> bool {
 /// otherwise the pair is inserted right after the `[general]` header (or a
 /// new section is appended when there is none).
 pub(crate) fn set_general_key(text: &str, key: &str, value: &str) -> String {
+    set_key(text, "general", key, value)
+}
+
+/// [`set_general_key`] for any `[section]`.
+pub(crate) fn set_key(text: &str, section: &str, key: &str, value: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let trailing_newline = text.ends_with('\n');
     let mut general_at: Option<usize> = None;
@@ -1126,7 +1156,7 @@ pub(crate) fn set_general_key(text: &str, key: &str, value: &str) -> String {
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim();
         if t.starts_with('[') {
-            in_general = is_general_header(t);
+            in_general = is_header(t, section);
             if in_general && general_at.is_none() {
                 general_at = Some(i);
             }
@@ -1147,7 +1177,7 @@ pub(crate) fn set_general_key(text: &str, key: &str, value: &str) -> String {
             if !lines.is_empty() && !lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
                 lines.push(String::new());
             }
-            lines.push("[general]".to_string());
+            lines.push(format!("[{section}]"));
             lines.push(fresh);
         }
     }

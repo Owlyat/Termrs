@@ -16,6 +16,8 @@ const MAX_REGS: u32 = 1024;
 const MAX_COLUMN_WORK: u64 = 4_000_000;
 
 /// A decoded sixel image ready for `KittyStore`.
+// The store takes its size from `dimensions`; only tests read these two.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct SixelImage {
     pub width: u32,
     pub height: u32,

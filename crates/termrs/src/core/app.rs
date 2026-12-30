@@ -17,6 +17,7 @@ use crate::keys::{self, Key, KeyKind, KeyPress, Mods};
 use crate::layout::LayoutFile;
 use crate::config::Startup;
 use crate::profiles::{self, Profile};
+use crate::theme_picker::{ThemeAction, ThemePicker};
 use crate::pty::{ScreenFormat, ScreenSource};
 use crate::scrollback::ScrollbackView;
 use crate::workspace::{Direction, SplitDir, Workspace};
@@ -136,6 +137,7 @@ pub enum Mode {
     Commands,
     CheatPicker,
     FontPicker,
+    ThemePicker,
     EnvEditor,
     Menu,
     Prompt,
@@ -194,6 +196,7 @@ pub enum Command {
     ZoomOut,
     ZoomReset,
     ChangeFont,
+    EditTheme,
     AskAi,
     EnvEditor,
     ImportCheat,
@@ -257,6 +260,7 @@ impl Command {
         (Command::ZoomOut, "Zoom out"),
         (Command::ZoomReset, "Zoom reset"),
         (Command::ChangeFont, "Change font..."),
+        (Command::EditTheme, "Edit theme colors..."),
         (Command::AskAi, "Ask AI for a command"),
         (Command::EnvEditor, "Environment variables (vim editor)"),
         (Command::ImportCheat, "Import commands from cheat.sh"),
@@ -958,6 +962,7 @@ pub struct App {
     pub(crate) cheat_picker: Option<CheatPicker>,
     /// Font picker overlay (palette "Change font...").
     pub(crate) font_picker: Option<FontPicker>,
+    pub(crate) theme_picker: Option<ThemePicker>,
     /// Committed environment overlay applied to newly spawned panes.
     pub(crate) env: EnvOverlay,
     /// Where the overlay is persisted (server mode uses a temp file).
@@ -1162,6 +1167,7 @@ impl App {
             command_args: None,
             cheat_picker: None,
             font_picker: None,
+            theme_picker: None,
             env,
             env_path,
             env_load_error,
@@ -1581,6 +1587,7 @@ impl App {
             || self.command_args.is_some()
             || self.cheat_picker.is_some()
             || self.font_picker.is_some()
+            || self.theme_picker.is_some()
             || self.env_editor.is_some()
             || self.image.is_some()
             || self.share_qr.is_some()
@@ -2718,6 +2725,10 @@ impl App {
                 self.handle_cheat_picker_key(ev);
                 return true;
             }
+            Mode::ThemePicker => {
+                self.handle_theme_picker_key(&ev);
+                return true;
+            }
             Mode::FontPicker => {
                 self.handle_font_picker_key(ev);
                 return true;
@@ -2817,6 +2828,8 @@ impl App {
             Mode::CheatPicker
         } else if self.font_picker.is_some() {
             Mode::FontPicker
+        } else if self.theme_picker.is_some() {
+            Mode::ThemePicker
         } else if self.env_editor.is_some() {
             Mode::EnvEditor
         } else if self.menu_open {
@@ -3763,6 +3776,40 @@ impl App {
         }
     }
 
+    fn handle_theme_picker_key(&mut self, ev: &KeyPress) {
+        let Some(picker) = self.theme_picker.as_mut() else {
+            return;
+        };
+        match picker.handle_key(ev) {
+            ThemeAction::None => {}
+            ThemeAction::Cancel => self.theme_picker = None,
+            ThemeAction::Save => {
+                let Some(picker) = self.theme_picker.take() else {
+                    return;
+                };
+                let mut theme = self.config.theme.clone();
+                picker.apply(&mut theme);
+                let old = self.theme;
+                self.config.theme = theme;
+                self.theme = self.config.theme.resolve();
+                self.rebuild_for_theme(old);
+                self.status = match self.config.write_theme_settings() {
+                    Ok(path) => format!("theme saved to {}", path.display()),
+                    Err(e) => format!("theme applied, not saved: {e}"),
+                };
+                log::info!("{}", self.status);
+            }
+        }
+    }
+
+    /// The GPU backend bakes in the default colors, so a new foreground or
+    /// background needs the rebuild a font change triggers.
+    fn rebuild_for_theme(&mut self, old: ThemeColors) {
+        if (old.fg, old.bg) != (self.theme.fg, self.theme.bg) {
+            self.font_request = Some(self.config.general.font.clone());
+        }
+    }
+
     /// Close the picker, restoring the font + size live at open. The config
     /// file is untouched (it only changes on Enter).
     pub(crate) fn cancel_font_picker(&mut self) {
@@ -4574,6 +4621,10 @@ impl App {
             Command::ZoomOut => self.zoom_by(-1),
             Command::ZoomReset => self.zoom_reset(),
             Command::ChangeFont => self.open_font_picker(),
+            Command::EditTheme => {
+                self.theme_picker = Some(ThemePicker::new(self.theme));
+                self.status.clear();
+            }
             Command::AskAi => self.prompt = Some(Prompt::open(PromptKind::AskAi)),
             Command::EnvEditor => self.open_env_editor(),
             Command::ImportCheat => {
@@ -5089,7 +5140,9 @@ impl App {
         let old_size = self.config.general.font_size.max(6);
         let old_font = self.config.general.font.clone();
         self.config = new_cfg;
+        let old_theme = self.theme;
         self.theme = self.config.theme.resolve();
+        self.rebuild_for_theme(old_theme);
         let size = self.config.general.font_size.max(6);
         if size != old_size {
             self.font_size = size;
