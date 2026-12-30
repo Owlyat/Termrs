@@ -2461,6 +2461,8 @@ mod app_tests {
                 false,
             )
             .expect("app boots");
+            // The app opens it on first use only; these tests seed it first.
+            app.db = Some(crate::commands_db::CommandDb::open(&dbpath).expect("db opens"));
             app.db
                 .as_ref()
                 .unwrap()
@@ -2508,6 +2510,8 @@ mod app_tests {
                 false,
             )
             .expect("app boots");
+            // The app opens it on first use only; these tests seed it first.
+            app.db = Some(crate::commands_db::CommandDb::open(&dbpath).expect("db opens"));
             app.db
                 .as_ref()
                 .unwrap()
@@ -2602,6 +2606,8 @@ mod app_tests {
                 false,
             )
             .expect("app boots");
+            // The app opens it on first use only; these tests seed it first.
+            app.db = Some(crate::commands_db::CommandDb::open(&dbpath).expect("db opens"));
             let id = app
                 .db
                 .as_ref()
@@ -2669,6 +2675,8 @@ mod app_tests {
                 false,
             )
             .expect("app boots");
+            // The app opens it on first use only; these tests seed it first.
+            app.db = Some(crate::commands_db::CommandDb::open(&dbpath).expect("db opens"));
             app.db
                 .as_ref()
                 .unwrap()
@@ -2711,6 +2719,8 @@ mod app_tests {
                 false,
             )
             .expect("app boots");
+            // The app opens it on first use only; these tests seed it first.
+            app.db = Some(crate::commands_db::CommandDb::open(&dbpath).expect("db opens"));
             app.db
                 .as_ref()
                 .unwrap()
@@ -2804,6 +2814,8 @@ mod app_tests {
                 false,
             )
             .expect("app boots");
+            // The app opens it on first use only; these tests seed it first.
+            app.db = Some(crate::commands_db::CommandDb::open(&dbpath).expect("db opens"));
             app.cheat_picker = Some(CheatPicker::new(
                 "tar".into(),
                 vec![
@@ -2884,6 +2896,8 @@ mod app_tests {
                 false,
             )
             .expect("app boots");
+            // The app opens it on first use only; these tests seed it first.
+            app.db = Some(crate::commands_db::CommandDb::open(&dbpath).expect("db opens"));
             app.cheat_picker = Some(CheatPicker::new(
                 "tar".into(),
                 vec![
@@ -5921,12 +5935,17 @@ mod ai_tests {
             assert_eq!(out, r#"["a b"]"#, "argument was split");
         }
 
-        /// End-to-end regression: an unquoted `{question}` with spaces must reach
-        /// the program as one argument (the "invalid argument: are" case).
+        /// End-to-end regression: an unquoted `{question}` must reach the program
+        /// as one argument (the "invalid argument: are" case). The argument is
+        /// the path of the temp file holding the text.
         #[test]
         fn placeholder_value_stays_one_argument() {
             let out = run(r#"for %i in (-p {question}) do @echo [%i]"#, "", "a b").unwrap();
-            assert_eq!(out, r#"["a b"]"#, "placeholder value was split");
+            assert!(
+                out.starts_with('[') && out.ends_with(".txt]") && out.lines().count() == 1,
+                "placeholder value was split: {out}"
+            );
+            assert!(out.contains("termrs-ai-question-"), "not the question file: {out}");
         }
 
         /// A failing command reports its stderr and the exact line.
@@ -5956,7 +5975,7 @@ mod ai_tests {
                 std::fs::read_to_string(path_q).unwrap() == question,
                 "question file content"
             );
-            let path_p = out.split_whitespace().nth(3).unwrap();
+            let path_p = out.split_whitespace().nth(2).unwrap();
             assert_eq!(
                 std::fs::read_to_string(path_p).unwrap(),
                 prompt,
